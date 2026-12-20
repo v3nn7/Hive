@@ -218,6 +218,11 @@ pub enum ControlMessage {
         known_state_vector: u64,
     },
     MemorySync(MemorySyncMsg),
+    /// Directory creation/deletion sync so empty and newly created folders mirror across peers.
+    DirSync {
+        relative_path: String,
+        deleted: bool,
+    },
     /// Live in-memory unsaved buffer edit broadcast across host and peers (~30 Hz / instant typing).
     LiveBuffer {
         peer_id: String,

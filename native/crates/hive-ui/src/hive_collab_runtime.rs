@@ -55,6 +55,7 @@ pub struct LanCollabRuntime {
     live_buffers: HashMap<String, String>,
     pending_live_edits: Vec<(String, String)>,
     last_typing_at: Option<Instant>,
+    explorer_dirty: bool,
 }
 
 impl std::fmt::Debug for LanCollabRuntime {
@@ -249,6 +250,11 @@ impl LanCollabRuntime {
         std::mem::take(&mut self.pending_live_edits)
     }
 
+    /// Returns and clears whether a remote file or folder change requires refreshing Explorer.
+    pub fn take_explorer_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.explorer_dirty)
+    }
+
     /// Returns all remote peer presence snapshots currently viewing `relative_path`.
     pub fn remote_presences_in_file(&self, relative_path: &str) -> Vec<&RemotePresence> {
         self.presence.peers_in_file(relative_path)
@@ -355,15 +361,23 @@ impl LanCollabRuntime {
                     }
                 }
                 Ok(CollabEvent::Control(ControlMessage::MemorySync(file))) => {
-                    if !file.deleted {
+                    self.explorer_dirty = true;
+                    if file.deleted {
+                        self.last_sent_buffers.remove(&file.relative_path);
+                        self.live_buffers.remove(&file.relative_path);
+                    } else {
                         self.last_sent_buffers
                             .insert(file.relative_path.clone(), file.content.clone());
                         self.live_buffers
                             .insert(file.relative_path.clone(), file.content.clone());
                         self.pending_live_edits
                             .push((file.relative_path, file.content));
-                        changed = true;
                     }
+                    changed = true;
+                }
+                Ok(CollabEvent::Control(ControlMessage::DirSync { .. })) => {
+                    self.explorer_dirty = true;
+                    changed = true;
                 }
                 Ok(CollabEvent::Status(msg)) => {
                     if msg.starts_with("Connected to ") {

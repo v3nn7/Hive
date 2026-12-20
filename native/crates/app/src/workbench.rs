@@ -812,6 +812,11 @@ impl Render for Workbench {
             );
         }
         self.apply_pending_collab_edits();
+        if self.settings_modal.take_explorer_dirty() {
+            if let Some(folder) = self.folder.as_ref() {
+                folder.refresh();
+            }
+        }
         if self.settings_modal.is_lan_active() {
             static LAN_TICK_RUNNING: std::sync::atomic::AtomicBool =
                 std::sync::atomic::AtomicBool::new(false);
@@ -848,6 +853,12 @@ impl Render for Workbench {
                                     dirty = true;
                                 }
                                 if workbench.apply_pending_collab_edits() {
+                                    dirty = true;
+                                }
+                                if workbench.settings_modal.take_explorer_dirty() {
+                                    if let Some(folder) = workbench.folder.as_ref() {
+                                        folder.refresh();
+                                    }
                                     dirty = true;
                                 }
                                 workbench.broadcast_active_collab_state();

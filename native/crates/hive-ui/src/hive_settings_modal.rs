@@ -359,6 +359,14 @@ impl HiveSettingsModalState {
             .unwrap_or_default()
     }
 
+    /// Returns and clears whether Explorer needs a refresh after remote file/folder changes.
+    pub fn take_explorer_dirty(&self) -> bool {
+        self.lan_runtime
+            .lock()
+            .ok()
+            .is_some_and(|mut rt| rt.take_explorer_dirty())
+    }
+
     /// Returns owned snapshots of remote peer cursors/selections in `relative_path`.
     pub fn remote_presences_in_file(
         &self,

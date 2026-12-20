@@ -10,7 +10,7 @@ pub mod protocol;
 pub mod session;
 pub mod transport;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -181,9 +181,51 @@ async fn read_control_frame(recv: &mut RecvStream) -> Result<Option<ControlMessa
     Ok(Some(msg))
 }
 
+/// Tracks either a file change (`MemorySync`) or a directory creation/deletion (`DirSync`).
+#[derive(Clone, Debug)]
+enum FsSyncItem {
+    File(MemorySyncMsg),
+    Dir { relative_path: String, deleted: bool },
+}
+
+fn should_skip_sync_entry(name: &str) -> bool {
+    matches!(name, ".git" | "target" | "node_modules" | "upstream" | "__pycache__")
+}
+
+fn collect_workspace_dirs(root: &Path) -> Vec<String> {
+    const MAX_DIRS: usize = 2000;
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if out.len() >= MAX_DIRS {
+                return out;
+            }
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if should_skip_sync_entry(&name) {
+                continue;
+            }
+            if path.is_dir() {
+                if let Ok(rel) = path.strip_prefix(root) {
+                    let rel_str = rel.to_string_lossy().replace('\\', "/");
+                    if !rel_str.is_empty() {
+                        out.push(rel_str);
+                    }
+                }
+                stack.push(path);
+            }
+        }
+    }
+    out
+}
+
 fn collect_workspace_snapshot(root: &Path) -> Vec<MemorySyncMsg> {
-    const MAX_FILES: usize = 200;
-    const MAX_FILE_BYTES: u64 = 256 * 1024;
+    const MAX_FILES: usize = 4000;
+    const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
     let mut out = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -196,10 +238,7 @@ fn collect_workspace_snapshot(root: &Path) -> Vec<MemorySyncMsg> {
             }
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().into_owned();
-            if matches!(
-                name.as_str(),
-                ".git" | "target" | "node_modules" | "upstream" | "__pycache__"
-            ) {
+            if should_skip_sync_entry(&name) {
                 continue;
             }
             if path.is_dir() {
@@ -230,17 +269,21 @@ fn collect_workspace_snapshot(root: &Path) -> Vec<MemorySyncMsg> {
     out
 }
 
-/// Fast stat-gated workspace diff (`mtime` + `len` checked first so 30 Hz polling
+/// Fast stat-gated workspace diff (`mtime` + `len` checked first so 30 ms polling
 /// only reads files that actually changed on disk — near-zero CPU when idle).
+/// Also tracks directories so empty/new folders mirror immediately.
 fn poll_workspace_changes(
     root: &Path,
     stats: &mut HashMap<String, (u128, u64)>,
+    dirs: &mut HashSet<String>,
     known: &Arc<Mutex<HashMap<String, String>>>,
     version_counter: &mut u64,
-) -> Vec<MemorySyncMsg> {
-    const MAX_FILES: usize = 200;
-    const MAX_FILE_BYTES: u64 = 256 * 1024;
-    let mut seen = HashMap::<String, (u128, u64)>::new();
+) -> Vec<FsSyncItem> {
+    const MAX_FILES: usize = 4000;
+    const MAX_DIRS: usize = 2000;
+    const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+    let mut seen_files = HashMap::<String, (u128, u64)>::new();
+    let mut seen_dirs = HashSet::<String>::new();
     let mut changes = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -248,20 +291,28 @@ fn poll_workspace_changes(
             continue;
         };
         for entry in entries.flatten() {
-            if seen.len() >= MAX_FILES {
-                break;
-            }
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().into_owned();
-            if matches!(
-                name.as_str(),
-                ".git" | "target" | "node_modules" | "upstream" | "__pycache__"
-            ) {
+            if should_skip_sync_entry(&name) {
                 continue;
             }
             if path.is_dir() {
-                stack.push(path);
-            } else if path.is_file() {
+                if seen_dirs.len() < MAX_DIRS {
+                    if let Ok(rel) = path.strip_prefix(root) {
+                        let rel_str = rel.to_string_lossy().replace('\\', "/");
+                        if !rel_str.is_empty() {
+                            if !dirs.contains(&rel_str) {
+                                changes.push(FsSyncItem::Dir {
+                                    relative_path: rel_str.clone(),
+                                    deleted: false,
+                                });
+                            }
+                            seen_dirs.insert(rel_str);
+                        }
+                    }
+                    stack.push(path);
+                }
+            } else if path.is_file() && seen_files.len() < MAX_FILES {
                 let Ok(meta) = entry.metadata() else {
                     continue;
                 };
@@ -278,7 +329,7 @@ fn poll_workspace_changes(
                     .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                     .map_or(0, |d| d.as_nanos());
                 let sig = (mtime, meta.len());
-                seen.insert(rel_str.clone(), sig);
+                seen_files.insert(rel_str.clone(), sig);
                 if stats.get(&rel_str) == Some(&sig) {
                     continue;
                 }
@@ -298,33 +349,63 @@ fn poll_workspace_changes(
                     });
                 if is_new_or_changed {
                     *version_counter = version_counter.saturating_add(1);
-                    changes.push(MemorySyncMsg {
+                    changes.push(FsSyncItem::File(MemorySyncMsg {
                         relative_path: rel_str,
                         content,
                         state_version: *version_counter,
                         deleted: false,
-                    });
+                    }));
                 }
             }
         }
     }
-    // Detect deletions.
+    // Detect deleted files.
     for old_path in stats.keys() {
-        if !seen.contains_key(old_path) {
+        if !seen_files.contains_key(old_path) {
             if let Ok(mut k) = known.lock() {
                 k.remove(old_path);
             }
             *version_counter = version_counter.saturating_add(1);
-            changes.push(MemorySyncMsg {
+            changes.push(FsSyncItem::File(MemorySyncMsg {
                 relative_path: old_path.clone(),
                 content: String::new(),
                 state_version: *version_counter,
                 deleted: true,
-            });
+            }));
         }
     }
-    *stats = seen;
+    // Detect deleted directories (deepest first).
+    let mut removed_dirs: Vec<String> = dirs
+        .iter()
+        .filter(|d| !seen_dirs.contains(*d))
+        .cloned()
+        .collect();
+    removed_dirs.sort_by_key(|d| std::cmp::Reverse(d.len()));
+    for old_dir in removed_dirs {
+        changes.push(FsSyncItem::Dir {
+            relative_path: old_dir,
+            deleted: true,
+        });
+    }
+    *stats = seen_files;
+    *dirs = seen_dirs;
     changes
+}
+
+fn apply_sync_dir(root: &Path, rel: &str, deleted: bool) -> bool {
+    let Some(target) = safe_join_relative(root, rel) else {
+        return false;
+    };
+    if deleted {
+        if target.exists() {
+            return std::fs::remove_dir_all(&target).is_ok();
+        }
+        return false;
+    }
+    if target.is_dir() {
+        return false;
+    }
+    std::fs::create_dir_all(&target).is_ok()
 }
 
 fn apply_sync_file(root: &Path, file: &MemorySyncMsg, known: &Arc<Mutex<HashMap<String, String>>>) -> bool {
@@ -406,16 +487,17 @@ impl CollabHost {
             cert_fingerprint: cert_fingerprint.clone(),
         });
 
-        let (sync_bcast, _) = broadcast::channel::<(String, MemorySyncMsg)>(256);
+        let (sync_bcast, _) = broadcast::channel::<(String, ControlMessage)>(512);
         let (presence_bcast, _) = broadcast::channel::<(String, PresenceUpdate)>(256);
         let (live_bcast, _) = broadcast::channel::<(String, ControlMessage)>(256);
         let stopped = Arc::new(AtomicBool::new(false));
         let host_known = Arc::new(Mutex::new(HashMap::<String, String>::new()));
         if let Some(root) = workspace_root.as_deref() {
             let mut seed_stats = HashMap::new();
+            let mut seed_dirs = HashSet::new();
             let mut ver = 0u64;
-            let _ = poll_workspace_changes(root, &mut seed_stats, &host_known, &mut ver);
-            // Spawn 30 Hz (33 ms) realtime stat-gated watcher broadcasting host edits to all peers.
+            let _ = poll_workspace_changes(root, &mut seed_stats, &mut seed_dirs, &host_known, &mut ver);
+            // Spawn 30 ms realtime stat-gated watcher broadcasting host edits, new folders, and deletions to all peers.
             let watch_root = root.to_path_buf();
             let watch_known = host_known.clone();
             let watch_bcast = sync_bcast.clone();
@@ -423,6 +505,7 @@ impl CollabHost {
             let watch_stopped = stopped.clone();
             tokio::spawn(async move {
                 let mut stats = seed_stats;
+                let mut dirs = seed_dirs;
                 let mut version = ver;
                 let mut interval = tokio::time::interval(Duration::from_millis(30));
                 loop {
@@ -430,15 +513,26 @@ impl CollabHost {
                     if watch_stopped.load(Ordering::Acquire) {
                         break;
                     }
-                    let changes =
-                        poll_workspace_changes(&watch_root, &mut stats, &watch_known, &mut version);
-                    for msg in changes {
-                        let label = if msg.deleted { "Deleted" } else { "Synced" };
-                        let _ = watch_tx.send(CollabEvent::Status(format!(
-                            "{label}: {}",
-                            msg.relative_path
-                        )));
-                        let _ = watch_bcast.send(("host".to_string(), msg));
+                    let changes = poll_workspace_changes(
+                        &watch_root,
+                        &mut stats,
+                        &mut dirs,
+                        &watch_known,
+                        &mut version,
+                    );
+                    for item in changes {
+                        let (status, ctrl) = match item {
+                            FsSyncItem::File(msg) => {
+                                let label = if msg.deleted { "Deleted" } else { "Synced" };
+                                (format!("{label}: {}", msg.relative_path), ControlMessage::MemorySync(msg))
+                            }
+                            FsSyncItem::Dir { relative_path, deleted } => {
+                                let label = if deleted { "Deleted folder" } else { "Synced folder" };
+                                (format!("{label}: {relative_path}"), ControlMessage::DirSync { relative_path, deleted })
+                            }
+                        };
+                        let _ = watch_tx.send(CollabEvent::Status(status));
+                        let _ = watch_bcast.send(("host".to_string(), ctrl));
                     }
                 }
             });
@@ -502,8 +596,22 @@ impl CollabHost {
                     let peer_id = entry.peer_id.clone();
                     let _ = tx.send(CollabEvent::PeerJoined(entry));
 
-                    // Send initial workspace snapshot so joining peer sees the project immediately.
+                    // Send initial workspace snapshot (directories first, then files) so joining peer sees the whole project.
                     if let Some(root) = ws_root.as_deref() {
+                        for dir_rel in collect_workspace_dirs(root) {
+                            if write_control_frame(
+                                &mut send,
+                                &ControlMessage::DirSync {
+                                    relative_path: dir_rel,
+                                    deleted: false,
+                                },
+                            )
+                            .await
+                            .is_err()
+                            {
+                                break;
+                            }
+                        }
                         let files = collect_workspace_snapshot(root);
                         for file in files {
                             if write_control_frame(&mut send, &ControlMessage::MemorySync(file))
@@ -534,7 +642,7 @@ impl CollabHost {
                                         if origin == writer_peer_id {
                                             continue;
                                         }
-                                        if write_control_frame(&mut send, &ControlMessage::MemorySync(msg))
+                                        if write_control_frame(&mut send, &msg)
                                             .await
                                             .is_err()
                                         {
@@ -602,10 +710,22 @@ impl CollabHost {
                                             "{label}: {}",
                                             file.relative_path
                                         )));
-                                        let _ = tx.send(CollabEvent::Control(
-                                            ControlMessage::MemorySync(file.clone()),
-                                        ));
-                                        let _ = bcast.send((peer_id.clone(), file));
+                                        let ctrl = ControlMessage::MemorySync(file);
+                                        let _ = tx.send(CollabEvent::Control(ctrl.clone()));
+                                        let _ = bcast.send((peer_id.clone(), ctrl));
+                                    }
+                                }
+                            }
+                            ControlMessage::DirSync { relative_path, deleted } => {
+                                if let Some(root) = ws_root.as_deref() {
+                                    if apply_sync_dir(root, &relative_path, deleted) {
+                                        let label = if deleted { "Peer deleted folder" } else { "Peer created folder" };
+                                        let _ = tx.send(CollabEvent::Status(format!(
+                                            "{label}: {relative_path}"
+                                        )));
+                                        let ctrl = ControlMessage::DirSync { relative_path, deleted };
+                                        let _ = tx.send(CollabEvent::Control(ctrl.clone()));
+                                        let _ = bcast.send((peer_id.clone(), ctrl));
                                     }
                                 }
                             }
@@ -882,6 +1002,18 @@ impl CollabClient {
                             }
                         }
                     }
+                    ControlMessage::DirSync { relative_path, deleted } => {
+                        if apply_sync_dir(&dest_dir, &relative_path, deleted) && initial_sync_done {
+                            let label = if deleted { "Deleted folder" } else { "Synced folder" };
+                            let _ = tx.send(CollabEvent::Status(format!(
+                                "{label}: {relative_path}"
+                            )));
+                            let _ = tx.send(CollabEvent::Control(ControlMessage::DirSync {
+                                relative_path,
+                                deleted,
+                            }));
+                        }
+                    }
                     ControlMessage::ResyncRequest { .. } => {
                         if !initial_sync_done {
                             initial_sync_done = true;
@@ -890,31 +1022,49 @@ impl CollabClient {
                                 dest_dir: dest_dir.clone(),
                                 file_count,
                             });
-                            // Start 30 Hz (33 ms) realtime watcher pushing client edits back to host.
+                            // Start 30 ms realtime watcher pushing client edits, folders, and deletions back to host.
                             let wr = watch_root.clone();
                             let wk = watch_known.clone();
                             let wtx = watch_tx.clone();
                             let wout = out_tx_for_loop.clone();
                             watcher_task = Some(tokio::spawn(async move {
                                 let mut stats = HashMap::new();
+                                let mut dirs = HashSet::new();
                                 let mut version = 0u64;
-                                // Seed stats from already-synced files so we don't echo them back.
-                                let _ = poll_workspace_changes(&wr, &mut stats, &wk, &mut version);
+                                // Seed stats and dirs from already-synced workspace so we don't echo them back.
+                                let _ = poll_workspace_changes(&wr, &mut stats, &mut dirs, &wk, &mut version);
                                 let mut interval = tokio::time::interval(Duration::from_millis(30));
                                 loop {
                                     interval.tick().await;
                                     if wout.is_closed() {
                                         break;
                                     }
-                                    let changes =
-                                        poll_workspace_changes(&wr, &mut stats, &wk, &mut version);
-                                    for msg in changes {
-                                        let label = if msg.deleted { "Sent delete" } else { "Sent edit" };
-                                        let _ = wtx.send(CollabEvent::Status(format!(
-                                            "{label}: {}",
-                                            msg.relative_path
-                                        )));
-                                        if wout.send(ControlMessage::MemorySync(msg)).is_err() {
+                                    let changes = poll_workspace_changes(
+                                        &wr,
+                                        &mut stats,
+                                        &mut dirs,
+                                        &wk,
+                                        &mut version,
+                                    );
+                                    for item in changes {
+                                        let (status, ctrl) = match item {
+                                            FsSyncItem::File(msg) => {
+                                                let label = if msg.deleted { "Sent delete" } else { "Sent edit" };
+                                                (
+                                                    format!("{label}: {}", msg.relative_path),
+                                                    ControlMessage::MemorySync(msg),
+                                                )
+                                            }
+                                            FsSyncItem::Dir { relative_path, deleted } => {
+                                                let label = if deleted { "Sent folder delete" } else { "Sent folder" };
+                                                (
+                                                    format!("{label}: {relative_path}"),
+                                                    ControlMessage::DirSync { relative_path, deleted },
+                                                )
+                                            }
+                                        };
+                                        let _ = wtx.send(CollabEvent::Status(status));
+                                        if wout.send(ctrl).is_err() {
                                             return;
                                         }
                                     }
