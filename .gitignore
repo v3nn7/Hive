@@ -1,0 +1,25 @@
+.DS_Store
+Thumbs.db
+.claude/
+# No trailing slash: a symlinked upstream must be ignored too, or port/tools/infra/studio syncs it as a broken link.
+/upstream
+/native/target
+/out-exthost/
+/node_modules
+/site/node_modules
+/site/dist
+/port/results/raw
+/result
+
+# Local Hive AI config, secrets & runtime state (never commit API keys)
+.hive/
+ai_config.json
+.env
+.env.*
+!.env.example
+
+# Build artifacts & temporary files
+*.exe
+*.pdb
+*.tmp
+*.hive-img.tmp

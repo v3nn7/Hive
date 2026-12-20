@@ -1,0 +1,19 @@
+[package]
+name = "hive-ai"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Headless OpenRouter API client for Hive AI"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bytes = "1"
+futures = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
+serde.workspace = true
+serde_json.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros", "time", "process", "io-util"] }
