@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-use hive_collab::{CollabClient, CollabEvent, CollabHost, PeerEntry};
+use hive_collab::{CollabClient, CollabEvent, CollabHost, DiscoveredHost, PeerEntry, spawn_browser};
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
@@ -29,6 +29,9 @@ pub struct LanCollabRuntime {
     client: Option<CollabClient>,
     events_rx: Option<UnboundedReceiver<CollabEvent>>,
     pub join_link: Option<String>,
+    pub join_links: Vec<(String, String)>,
+    pub discovered_hosts: Vec<DiscoveredHost>,
+    discovery_rx: Option<UnboundedReceiver<DiscoveredHost>>,
     pub pin: Option<String>,
     pub peers: Vec<PeerEntry>,
     pub connected_label: Option<String>,
@@ -53,7 +56,11 @@ impl LanCollabRuntime {
     }
 
     pub fn is_connected(&self) -> bool {
-        self.client.is_some()
+        self.client.is_some() || self.connected_label.is_some()
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.host.is_some() || self.events_rx.is_some()
     }
 
     pub fn peer_count(&self) -> usize {
@@ -73,12 +80,14 @@ impl LanCollabRuntime {
         let host = CollabHost::start_with_workspace(bind_addr, workspace_name, workspace_root, tx)
             .map_err(|err| format!("Failed to start LAN host: {err}"))?;
         let link = host.join_link();
+        let links = host.join_links();
         let pin = host
             .session
             .lock()
             .map(|s| s.pairing_pin.clone())
             .unwrap_or_default();
         self.join_link = Some(link.clone());
+        self.join_links = links;
         self.pin = Some(pin);
         self.peers.clear();
         self.events_rx = Some(rx);
@@ -120,19 +129,47 @@ impl LanCollabRuntime {
         }
         self.events_rx = None;
         self.join_link = None;
+        self.join_links.clear();
         self.pin = None;
         self.peers.clear();
         self.connected_label = None;
         self.synced_workspace = None;
     }
 
+    /// Starts the background mDNS browser once so active hosts appear automatically.
+    pub fn ensure_discovery_running(&mut self) {
+        if self.discovery_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = unbounded_channel();
+        if spawn_browser(tx).is_ok() {
+            self.discovery_rx = Some(rx);
+        }
+    }
+
     /// Drains pending `CollabEvent`s without blocking the UI thread.
     /// Returns `true` when state changed and the UI should repaint.
     pub fn poll_events(&mut self) -> bool {
-        let Some(rx) = self.events_rx.as_mut() else {
-            return false;
-        };
         let mut changed = false;
+        if let Some(drx) = self.discovery_rx.as_mut() {
+            loop {
+                match drx.try_recv() {
+                    Ok(host) => {
+                        self.discovered_hosts.retain(|h| h.addr != host.addr);
+                        self.discovered_hosts.push(host);
+                        changed = true;
+                    }
+                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                        self.discovery_rx = None;
+                        break;
+                    }
+                }
+            }
+        }
+        let Some(rx) = self.events_rx.as_mut() else {
+            return changed;
+        };
         loop {
             match rx.try_recv() {
                 Ok(CollabEvent::HostStarted { addr, pin, .. }) => {

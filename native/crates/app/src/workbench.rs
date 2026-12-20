@@ -802,6 +802,39 @@ impl Render for Workbench {
             }
         }
         self.settings_modal.poll_lan_events();
+        if self.settings_modal.is_lan_active() {
+            static LAN_TICK_RUNNING: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if LAN_TICK_RUNNING
+                .compare_exchange(
+                    false,
+                    true,
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                let tick_view = cx.entity().downgrade();
+                cx.spawn(async move |_, cx| {
+                    loop {
+                        cx.background_executor().timer(std::time::Duration::from_millis(120)).await;
+                        let keep_going = tick_view
+                            .update(cx, |workbench, cx| {
+                                if workbench.settings_modal.poll_lan_events() {
+                                    cx.notify();
+                                }
+                                workbench.settings_modal.is_lan_active()
+                            })
+                            .unwrap_or(false);
+                        if !keep_going {
+                            break;
+                        }
+                    }
+                    LAN_TICK_RUNNING.store(false, std::sync::atomic::Ordering::Release);
+                })
+                .detach();
+            }
+        }
         let settings_modal = if self.settings_modal.open {
             let view = cx.entity().downgrade();
             let on_event = move |event: hive_settings_modal::SettingsModalEvent, window: &mut Window, cx: &mut gpui::App| {
@@ -815,6 +848,10 @@ impl Render for Workbench {
                         event,
                         hive_settings_modal::SettingsModalEvent::CopyJoinLink
                     );
+                    let copy_link_value = match &event {
+                        hive_settings_modal::SettingsModalEvent::CopyJoinLinkValue(v) => Some(v.clone()),
+                        _ => None,
+                    };
                     let is_join_clipboard = matches!(
                         event,
                         hive_settings_modal::SettingsModalEvent::JoinLanFromClipboard
@@ -828,7 +865,9 @@ impl Render for Workbench {
                         }
                         cx.notify();
                     } else if workbench.settings_modal.apply_event(event, &mut workbench.hive_ai) {
-                        if is_copy_join_link
+                        if let Some(link) = copy_link_value {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(link));
+                        } else if is_copy_join_link
                             && let Some(link) = workbench.settings_modal.join_link()
                         {
                             cx.write_to_clipboard(gpui::ClipboardItem::new_string(link));

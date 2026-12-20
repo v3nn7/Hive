@@ -143,6 +143,7 @@ pub enum SettingsModalEvent {
     ToggleConflictGuard,
     ToggleLanHost,
     CopyJoinLink,
+    CopyJoinLinkValue(String),
     JoinLanFromClipboard,
     DisconnectLan,
     SearchKeybindings(String),
@@ -272,6 +273,11 @@ impl HiveSettingsModalState {
         self.lan_runtime.lock().ok().and_then(|rt| rt.join_link.clone())
     }
 
+    /// Returns `true` when the LAN runtime is hosting or actively connecting/receiving events.
+    pub fn is_lan_active(&self) -> bool {
+        self.lan_runtime.lock().ok().is_some_and(|rt| rt.is_active())
+    }
+
     /// Returns the number of currently authenticated LAN peers.
     pub fn lan_peer_count(&self) -> usize {
         self.lan_runtime.lock().ok().map_or(0, |rt| rt.peer_count())
@@ -282,6 +288,9 @@ impl HiveSettingsModalState {
         let Ok(mut rt) = self.lan_runtime.lock() else {
             return false;
         };
+        if self.open && self.section == SettingsSection::LanCollab {
+            rt.ensure_discovery_running();
+        }
         let changed = rt.poll_events();
         if changed {
             if let Some(msg) = &rt.last_status {
@@ -447,6 +456,10 @@ impl HiveSettingsModalState {
                 } else {
                     "Start LAN host to generate a join link".to_string()
                 };
+                true
+            }
+            SettingsModalEvent::CopyJoinLinkValue(link) => {
+                self.status_message = format!("Copied to clipboard: {link}");
                 true
             }
             SettingsModalEvent::SearchKeybindings(query) => {
@@ -1533,7 +1546,13 @@ fn render_lan_section(modal: &HiveSettingsModalState, on_event: &EventHandler) -
     let host_cb = on_event.clone();
     let copy_cb = on_event.clone();
 
-    let status_card = settings_card("Host / Join Status")
+    let (join_links, discovered_hosts) = modal
+        .lan_runtime
+        .lock()
+        .ok()
+        .map(|rt| (rt.join_links.clone(), rt.discovered_hosts.clone()))
+        .unwrap_or_default();
+    let mut status_card = settings_card("Host / Join Status")
         .child(
             div()
                 .flex()
@@ -1572,49 +1591,110 @@ fn render_lan_section(modal: &HiveSettingsModalState, on_event: &EventHandler) -
                     move |window, cx| host_cb(SettingsModalEvent::ToggleLanHost, window, cx),
                 )),
         )
-        .child(kv_row("6-Digit Session PIN", &modal.lan_pin, modal.lan_hosting))
-        .child(kv_row(
-            "Join Link",
-            modal
-                .lan_runtime
-                .lock()
-                .ok()
-                .and_then(|rt| rt.join_link.clone())
-                .as_deref()
-                .unwrap_or("Start host to generate"),
-            modal.lan_hosting,
-        ))
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(8.))
-                .pt(px(4.))
-                .child({
-                    let join_cb = on_event.clone();
-                    action_button(
-                        "hive-settings-lan-join",
-                        "Join from Clipboard",
-                        false,
-                        move |window, cx| join_cb(SettingsModalEvent::JoinLanFromClipboard, window, cx),
-                    )
-                })
-                .child(action_button(
-                    "hive-settings-lan-copy",
-                    "Copy Join Link",
-                    false,
-                    move |window, cx| copy_cb(SettingsModalEvent::CopyJoinLink, window, cx),
-                )),
-        );
+        .child(kv_row("6-Digit Session PIN", &modal.lan_pin, modal.lan_hosting));
 
-    let (join_link_str, peers_snapshot, last_status) = modal
-        .lan_runtime
-        .lock()
-        .ok()
-        .map(|rt| (rt.join_link.clone(), rt.peers.clone(), rt.last_status.clone()))
-        .unwrap_or((None, Vec::new(), None));
+    if join_links.is_empty() {
+        status_card = status_card.child(kv_row("Join Link", "Start host to generate", false));
+    } else {
+        for (idx, (label, url)) in join_links.iter().enumerate() {
+            let copy_val_cb = on_event.clone();
+            let url_clone = url.clone();
+            let is_vpn = label.contains("VPN") || label == "Tailscale" || label == "Hamachi";
+            status_card = status_card.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(11.))
+                            .text_color(rgb(if is_vpn { AMBER_BRIGHT } else { TEXT_MUTED }))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .child(format!("{label}: {url}")),
+                    )
+                    .child(action_button(
+                        SharedString::from(format!("hive-settings-lan-copy-{idx}")),
+                        "Copy",
+                        is_vpn,
+                        move |window, cx| {
+                            copy_val_cb(SettingsModalEvent::CopyJoinLinkValue(url_clone.clone()), window, cx);
+                        },
+                    )),
+            );
+        }
+    }
+
+    let status_card = status_card.child(
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .pt(px(4.))
+            .child({
+                let join_cb = on_event.clone();
+                action_button(
+                    "hive-settings-lan-join",
+                    "Join from Clipboard",
+                    false,
+                    move |window, cx| join_cb(SettingsModalEvent::JoinLanFromClipboard, window, cx),
+                )
+            })
+            .child(action_button(
+                "hive-settings-lan-copy",
+                "Copy Join Link",
+                false,
+                move |window, cx| copy_cb(SettingsModalEvent::CopyJoinLink, window, cx),
+            )),
+    );
+
+    let mut hosts_card = settings_card("Discovered Active Hosts");
+    if discovered_hosts.is_empty() {
+        hosts_card = hosts_card.child(
+            div()
+                .text_size(px(11.))
+                .text_color(rgb(TEXT_DIM))
+                .child("Scanning LAN / VPN via mDNS (_hive-collab._udp.local.)..."),
+        );
+    } else {
+        for (idx, host) in discovered_hosts.iter().enumerate() {
+            let copy_addr_cb = on_event.clone();
+            let addr_text = format!("hive://{}:{}?pin=", host.addr.ip(), host.addr.port());
+            hosts_card = hosts_card.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(11.))
+                            .text_color(rgb(TEXT_PRIMARY))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .child(format!("{} · {}", host.workspace_name, host.addr)),
+                    )
+                    .child(action_button(
+                        SharedString::from(format!("hive-settings-lan-host-{idx}")),
+                        "Copy URI",
+                        false,
+                        move |window, cx| {
+                            copy_addr_cb(SettingsModalEvent::CopyJoinLinkValue(addr_text.clone()), window, cx);
+                        },
+                    )),
+            );
+        }
+    }
+
     let mut peers_card = settings_card("Connected Peers");
     if let Some(status) = modal.lan_runtime.lock().ok().and_then(|rt| rt.last_status.clone()) {
         peers_card = peers_card.child(
@@ -1672,6 +1752,7 @@ fn render_lan_section(modal: &HiveSettingsModalState, on_event: &EventHandler) -
         .flex_col()
         .gap(px(12.))
         .child(status_card)
+        .child(hosts_card)
         .child(peers_card)
         .child(policy_card)
 }

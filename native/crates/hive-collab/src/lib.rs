@@ -91,6 +91,65 @@ pub fn detect_lan_ip() -> Option<IpAddr> {
     (!ip.is_unspecified()).then_some(ip)
 }
 
+/// Detects all usable local IPv4 addresses, labeled so VPN interfaces such as
+/// Radmin VPN (`26.x.x.x`), Tailscale (`100.x.x.x`), and Hamachi (`25.x.x.x`)
+/// are surfaced alongside regular LAN adapters.
+pub fn detect_all_local_ips() -> Vec<(String, IpAddr)> {
+    let mut found: Vec<(String, IpAddr)> = Vec::new();
+    let mut push_unique = |ip: IpAddr| {
+        if !ip.is_ipv4() || ip.is_loopback() || ip.is_unspecified() {
+            return;
+        }
+        if found.iter().any(|(_, existing)| *existing == ip) {
+            return;
+        }
+        let IpAddr::V4(v4) = ip else { return };
+        let oct = v4.octets();
+        let label = match oct {
+            [26, _, _, _] => "Radmin VPN",
+            [100, b, _, _] if (64..=127).contains(&b) => "Tailscale",
+            [25, _, _, _] => "Hamachi",
+            [192, 168, _, _] | [10, _, _, _] => "LAN",
+            [172, b, _, _] if (16..=31).contains(&b) => "LAN",
+            [169, 254, _, _] => return,
+            _ => "Net",
+        };
+        found.push((label.to_string(), ip));
+    };
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = std::process::Command::new("ipconfig");
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        if let Ok(out) = cmd.output() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                if let Some((_, rhs)) = line.split_once(':') {
+                    let candidate = rhs.trim().trim_end_matches("(Preferred)").trim();
+                    if let Ok(ip) = candidate.parse::<std::net::Ipv4Addr>() {
+                        push_unique(IpAddr::V4(ip));
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(primary) = detect_lan_ip() {
+        push_unique(primary);
+    }
+
+    // Put VPN interfaces (Radmin/Tailscale/Hamachi) first so they are obvious to click.
+    found.sort_by_key(|(label, _)| match label.as_str() {
+        "Radmin VPN" => 0,
+        "Tailscale" => 1,
+        "Hamachi" => 2,
+        "LAN" => 3,
+        _ => 4,
+    });
+    found
+}
+
 async fn write_control_frame(send: &mut SendStream, msg: &ControlMessage) -> Result<()> {
     let frame = encode_frame(FrameKind::Control, msg)?;
     send.write_all(&frame).await?;
@@ -316,12 +375,36 @@ impl CollabHost {
 
     /// Returns the direct join link (`hive://<ip>:<port>?pin=<6-digit-pin>`).
     pub fn join_link(&self) -> String {
+        self.join_links()
+            .into_iter()
+            .next()
+            .map(|(_, url)| url)
+            .unwrap_or_else(|| {
+                let pin = self
+                    .session
+                    .lock()
+                    .map(|s| s.pairing_pin.clone())
+                    .unwrap_or_default();
+                format_join_link(self.local_addr, &pin)
+            })
+    }
+
+    /// Returns labeled join links for every detected local/VPN adapter
+    /// (e.g. Radmin VPN `26.x.x.x`, Tailscale `100.x.x.x`, LAN `192.168.x.x`).
+    pub fn join_links(&self) -> Vec<(String, String)> {
         let pin = self
             .session
             .lock()
             .map(|s| s.pairing_pin.clone())
             .unwrap_or_default();
-        format_join_link(self.local_addr, &pin)
+        let port = self.local_addr.port();
+        let ips = detect_all_local_ips();
+        if ips.is_empty() {
+            return vec![("LAN".to_string(), format_join_link(self.local_addr, &pin))];
+        }
+        ips.into_iter()
+            .map(|(label, ip)| (label, format_join_link(SocketAddr::new(ip, port), &pin)))
+            .collect()
     }
 
     /// Cleanly closes the host QUIC endpoint.
@@ -356,10 +439,16 @@ impl CollabClient {
     ) -> Result<Self> {
         let (server_addr, pin) = parse_join_link(&join_link)?;
         let endpoint = create_client_endpoint(None)?;
-        let conn = endpoint
+        let connect_fut = endpoint
             .connect(server_addr, "hive-collab")
-            .context("failed to start QUIC connect")?
+            .context("failed to start QUIC connect")?;
+        let conn = tokio::time::timeout(std::time::Duration::from_secs(8), connect_fut)
             .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "timed out connecting to {server_addr} — use Radmin VPN/Tailscale link or allow Hive UDP in Windows Firewall"
+                )
+            })?
             .context("failed to connect to LAN host")?;
         let (mut send, mut recv) = conn.open_bi().await?;
         let peer_id = format!("peer-{}", generate_pin());
@@ -400,7 +489,10 @@ impl CollabClient {
         });
 
         let tx = event_tx.clone();
+        let endpoint_for_loop = endpoint.clone();
+        let conn_for_loop = conn;
         tokio::spawn(async move {
+            let _keep_alive = (endpoint_for_loop, conn_for_loop, send);
             let mut file_count = 0usize;
             while let Ok(Some(msg)) = read_control_frame(&mut recv).await {
                 match msg {
