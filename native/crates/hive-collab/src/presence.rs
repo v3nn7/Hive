@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use crate::protocol::{PresenceUpdate, SelectionRange};
 
-/// Minimum interval between routine cursor/typing datagrams (~25 Hz).
-pub const PRESENCE_MIN_INTERVAL: Duration = Duration::from_millis(40);
+/// Minimum interval between routine cursor/typing datagrams (~33 Hz).
+pub const PRESENCE_MIN_INTERVAL: Duration = Duration::from_millis(30);
 
 /// Duration of inactivity after which a remote peer's floating name pill auto-dims.
 pub const INACTIVITY_DIM_AFTER: Duration = Duration::from_secs(5);

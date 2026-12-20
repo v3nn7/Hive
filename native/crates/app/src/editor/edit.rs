@@ -1283,6 +1283,120 @@ impl OpenEditor {
         drop(model);
         change
     }
+
+    /// Applies a full-document text update received from a remote LAN collaborator
+    /// directly to this in-memory buffer using a minimal common-prefix/common-suffix
+    /// diff so syntax highlighting, folding, and the local cursor stay smooth.
+    /// Does NOT push onto the local undo stack. Returns `true` if the text changed.
+    pub fn apply_remote_collab_text(&mut self, new_text: &str) -> bool {
+        let normalized = if new_text.contains('\r') {
+            std::borrow::Cow::Owned(new_text.replace("\r\n", "\n").replace('\r', "\n"))
+        } else {
+            std::borrow::Cow::Borrowed(new_text)
+        };
+        let new_lines: Vec<&str> = normalized.split('\n').collect();
+        let diff = {
+            let doc = self.document();
+            let old_lines = &doc.lines;
+            let mut prefix_lines = 0usize;
+            while prefix_lines < old_lines.len()
+                && prefix_lines < new_lines.len()
+                && old_lines[prefix_lines] == new_lines[prefix_lines]
+            {
+                prefix_lines += 1;
+            }
+            if prefix_lines == old_lines.len() && prefix_lines == new_lines.len() {
+                return false;
+            }
+            let mut suffix_lines = 0usize;
+            while prefix_lines + suffix_lines < old_lines.len()
+                && prefix_lines + suffix_lines < new_lines.len()
+                && old_lines[old_lines.len() - 1 - suffix_lines]
+                    == new_lines[new_lines.len() - 1 - suffix_lines]
+            {
+                suffix_lines += 1;
+            }
+            let old_end_line = old_lines.len() - suffix_lines;
+            let new_end_line = new_lines.len() - suffix_lines;
+            if old_end_line == prefix_lines + 1 && new_end_line == prefix_lines + 1 {
+                // Single-line edit: compute exact char-level prefix/suffix for minimal churn.
+                let old_chars: Vec<char> = old_lines[prefix_lines].chars().collect();
+                let new_chars: Vec<char> = new_lines[prefix_lines].chars().collect();
+                let mut pre = 0usize;
+                while pre < old_chars.len() && pre < new_chars.len() && old_chars[pre] == new_chars[pre] {
+                    pre += 1;
+                }
+                let mut suf = 0usize;
+                while pre + suf < old_chars.len()
+                    && pre + suf < new_chars.len()
+                    && old_chars[old_chars.len() - 1 - suf] == new_chars[new_chars.len() - 1 - suf]
+                {
+                    suf += 1;
+                }
+                let start = Position { line: prefix_lines, column: pre };
+                let end = Position { line: prefix_lines, column: old_chars.len() - suf };
+                let replacement: String = new_chars[pre..new_chars.len() - suf].iter().collect();
+                (start, end, replacement)
+            } else {
+                let start = Position { line: prefix_lines, column: 0 };
+                let end_line = old_end_line.saturating_sub(1);
+                let end_col = if old_end_line > prefix_lines {
+                    old_lines[end_line].chars().count()
+                } else {
+                    0
+                };
+                if old_end_line > prefix_lines && new_end_line > prefix_lines {
+                    let end = Position { line: end_line, column: end_col };
+                    let replacement = new_lines[prefix_lines..new_end_line].join("\n");
+                    (start, end, replacement)
+                } else if old_end_line > prefix_lines {
+                    // Pure line deletion.
+                    if prefix_lines > 0 {
+                        let prev_col = old_lines[prefix_lines - 1].chars().count();
+                        let start = Position { line: prefix_lines - 1, column: prev_col };
+                        let end = Position { line: end_line, column: end_col };
+                        (start, end, String::new())
+                    } else if old_end_line < old_lines.len() {
+                        (Position { line: 0, column: 0 }, Position { line: old_end_line, column: 0 }, String::new())
+                    } else {
+                        (Position { line: 0, column: 0 }, Position { line: end_line, column: end_col }, String::new())
+                    }
+                } else if prefix_lines > 0 {
+                    // Pure line insertion after `prefix_lines - 1`.
+                    let prev_col = old_lines[prefix_lines - 1].chars().count();
+                    let start = Position { line: prefix_lines - 1, column: prev_col };
+                    let replacement = format!("\n{}", new_lines[prefix_lines..new_end_line].join("\n"));
+                    (start, start, replacement)
+                } else {
+                    let replacement = format!("{}\n", new_lines[prefix_lines..new_end_line].join("\n"));
+                    (Position { line: 0, column: 0 }, Position { line: 0, column: 0 }, replacement)
+                }
+            }
+        };
+        let (start, end, replacement) = diff;
+        if start == end && replacement.is_empty() {
+            return false;
+        }
+        let _ = self.replace(start, end, &replacement);
+        self.text_model_mut().version_id += 1;
+        let clamp = |pos: Position, lines: &[String]| -> Position {
+            let line = pos.line.min(lines.len().saturating_sub(1));
+            let col = pos.column.min(lines[line].chars().count());
+            Position { line, column: col }
+        };
+        let clamped: Vec<Selection> = {
+            let doc = self.document();
+            self.selections
+                .iter()
+                .map(|sel| Selection {
+                    anchor: clamp(sel.anchor, &doc.lines),
+                    head: clamp(sel.head, &doc.lines),
+                })
+                .collect()
+        };
+        self.after_text_change(clamped);
+        true
+    }
 }
 
 /// What copy puts on the clipboard (`ClipboardStoredMetadata`).

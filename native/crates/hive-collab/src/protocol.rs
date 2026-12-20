@@ -218,6 +218,13 @@ pub enum ControlMessage {
         known_state_vector: u64,
     },
     MemorySync(MemorySyncMsg),
+    /// Live in-memory unsaved buffer edit broadcast across host and peers (~30 Hz / instant typing).
+    LiveBuffer {
+        peer_id: String,
+        relative_path: String,
+        content: String,
+        version: u64,
+    },
     AiRequest(AiProxyRequest),
     AiResponse(AiProxyResponse),
     BuildLog(BuildLogChunk),

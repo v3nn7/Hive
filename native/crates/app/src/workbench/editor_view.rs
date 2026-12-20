@@ -2285,6 +2285,13 @@ impl Workbench {
         let word_highlights: Vec<_> = visible_model_lines.filter(|_| !stacked || focused).map_or_else(Vec::new, |(start, end)| {
             editor.highlights.iter().filter(|(line, _)| (start..=end).contains(line)).collect()
         });
+        let remote_presences: Vec<(hive_collab::PresenceUpdate, bool)> = if !in_cell && self.settings_modal.is_lan_active() && editor.document().scheme == "file" {
+            self.collab_relative_path(&editor.document().path)
+                .map(|rel| self.settings_modal.remote_presences_in_file(&rel))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let drawn = range
             .map(|view_line| {
                 let segment = editor.segment(view_line);
@@ -2483,6 +2490,43 @@ impl Workbench {
                 content = content.children(self.unicode_highlight_boxes(editor, index, unicode.as_ref(), char_width));
                 content = content.children(self.keybinding_mark_boxes(editor, index, |column| layout.x(column) * char_width));
                 content = content.children(self.marker_line_decorations(editor, index, char_width, |column| layout.x(column) * char_width));
+                // Remote LAN collaborator selections (translucent peer color under text).
+                for (remote, dimmed) in &remote_presences {
+                    let base = rgb(remote.color_rgb);
+                    let sel_bg = gpui::Rgba {
+                        r: base.r,
+                        g: base.g,
+                        b: base.b,
+                        a: if *dimmed { 0.14 } else { 0.26 },
+                    };
+                    for sel in &remote.selections {
+                        let mapped = Selection {
+                            anchor: Position { line: sel.start_line as usize, column: sel.start_col as usize },
+                            head: Position { line: sel.end_line as usize, column: sel.end_col as usize },
+                        };
+                        let Some((start, end, line_break)) = selected_columns(mapped, index, text) else {
+                            continue;
+                        };
+                        let line_len = text.chars().count();
+                        let (start, end) = (start.min(line_len), end.min(line_len));
+                        if start >= end && !line_break {
+                            continue;
+                        }
+                        let (left, right) = layout.range(start, end);
+                        let left_px = left * char_width;
+                        let width_px = (right - left) * char_width + if line_break { char_width } else { 0. };
+                        content = content.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .h_full()
+                                .left(px(left_px))
+                                .w(px(width_px.max(2.)))
+                                .rounded(px(2.))
+                                .bg(sel_bg),
+                        );
+                    }
+                }
                 content = content.children(find_matches);
                 content = content.children(self.linked_editing_empty_boxes(editor, index, |column| layout.x(column) * char_width));
                 content = content.children(self.comment_range_highlights(editor, index, char_width, window));
@@ -2588,6 +2632,55 @@ impl Workbench {
                     // viewCursor.ts: a 2px cursor sits 1px left, between the chars.
                     let left = if x >= 1. { x - 1. } else { x };
                     content = content.child(div().absolute().top(px(top)).left(px(left)).w(px(2.)).h(px(height)).opacity(look.opacity).bg(color));
+                }
+                // Remote LAN collaborator carets + floating nickname flags next to the cursor.
+                let mut remote_pills: Vec<gpui::AnyElement> = Vec::new();
+                for (remote, dimmed) in &remote_presences {
+                    if remote.cursor_line as usize != index {
+                        continue;
+                    }
+                    let col = (remote.cursor_col as usize).min(text.chars().count());
+                    let rx = layout.x(col) * char_width;
+                    let rleft = if rx >= 1. { rx - 1. } else { rx };
+                    let rcolor = rgb(remote.color_rgb);
+                    let opacity = if *dimmed { 0.45 } else { 1.0 };
+                    content = content.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left(px(rleft))
+                            .w(px(2.))
+                            .h(px(metrics.line_height))
+                            .opacity(opacity)
+                            .bg(rcolor),
+                    );
+                    let pill_x = rleft - scroll_left - shift + 3.;
+                    if pill_x >= -4. {
+                        let label = if remote.is_typing && !*dimmed {
+                            format!("{} ·", remote.display_name)
+                        } else {
+                            remote.display_name.clone()
+                        };
+                        let pill_top = if view_line == 0 { 1. } else { -13. };
+                        remote_pills.push(
+                            div()
+                                .absolute()
+                                .left(px(metrics.content_left() + pill_x))
+                                .top(px(pill_top))
+                                .px(px(5.))
+                                .py(px(1.))
+                                .rounded(px(3.))
+                                .bg(rcolor)
+                                .text_color(rgb(0x111317))
+                                .text_size(px(10.))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .line_height(px(12.))
+                                .whitespace_nowrap()
+                                .opacity(opacity)
+                                .child(label)
+                                .into_any_element(),
+                        );
+                    }
                 }
                 if let Some(target) = self.text_drag.as_ref().and_then(|drag| drag.target).or(self.drop_target()).filter(|target| target.line == index) {
                     content = content.child(self.drop_target_marker(layout.x(target.column) * char_width));
@@ -2736,10 +2829,135 @@ impl Workbench {
                     .children(self.comment_glyph(editor, index, metrics, cx))
                     .child(content)
                     .children(show_more)
+                    .children(remote_pills)
             })
             .collect();
         schedule_background_tokenization(&editor.model, self.editors.active_tab_id(), cx);
         drawn
+    }
+
+    /// Converts an editor file path into a forward-slash workspace-relative path for LAN collab.
+    pub(super) fn collab_relative_path(&self, path: &std::path::Path) -> Option<String> {
+        let root = self
+            .folder
+            .as_ref()
+            .and_then(|f| f.workspace.folders.first())
+            .and_then(|wf| wf.local_path())
+            .or(self.hive_ai.workspace_root.as_deref())?;
+        if let Ok(rel) = path.strip_prefix(root) {
+            return Some(rel.to_string_lossy().replace('\\', "/"));
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let p_str = path.to_string_lossy().replace('/', "\\");
+            let mut r_str = root.to_string_lossy().replace('/', "\\");
+            if !r_str.ends_with('\\') {
+                r_str.push('\\');
+            }
+            if p_str.len() >= r_str.len()
+                && p_str[..r_str.len()].eq_ignore_ascii_case(&r_str)
+            {
+                return Some(p_str[r_str.len()..].replace('\\', "/"));
+            }
+        }
+        None
+    }
+
+    /// Applies queued remote live buffer edits directly into matching open editor tabs.
+    pub(super) fn apply_pending_collab_edits(&mut self) -> bool {
+        let edits = self.settings_modal.take_pending_live_edits();
+        if edits.is_empty() {
+            return false;
+        }
+        let mut applied_any = false;
+        let targets: Vec<(String, String)> = edits;
+        let roots: Vec<std::path::PathBuf> = self
+            .folder
+            .as_ref()
+            .and_then(|f| f.workspace.folders.first())
+            .and_then(|wf| wf.local_path())
+            .into_iter()
+            .map(std::path::Path::to_path_buf)
+            .chain(self.hive_ai.workspace_root.clone())
+            .collect();
+        if roots.is_empty() {
+            return false;
+        }
+        for editor in self.editors.all_editors_mut() {
+            if editor.document().scheme != "file" {
+                continue;
+            }
+            let doc_path = editor.document().path.clone();
+            let rel = roots.iter().find_map(|root| {
+                if let Ok(r) = doc_path.strip_prefix(root) {
+                    return Some(r.to_string_lossy().replace('\\', "/"));
+                }
+                #[cfg(target_os = "windows")]
+                {
+                    let p_str = doc_path.to_string_lossy().replace('/', "\\");
+                    let mut r_str = root.to_string_lossy().replace('/', "\\");
+                    if !r_str.ends_with('\\') {
+                        r_str.push('\\');
+                    }
+                    if p_str.len() >= r_str.len()
+                        && p_str[..r_str.len()].eq_ignore_ascii_case(&r_str)
+                    {
+                        return Some(p_str[r_str.len()..].replace('\\', "/"));
+                    }
+                }
+                None
+            });
+            let Some(rel) = rel else { continue };
+            for (edit_rel, content) in &targets {
+                if *edit_rel == rel && editor.apply_remote_collab_text(content) {
+                    applied_any = true;
+                }
+            }
+        }
+        applied_any
+    }
+
+    /// Broadcasts the active editor's unsaved live buffer text and cursor/selection presence.
+    pub(super) fn broadcast_active_collab_state(&mut self) {
+        if !self.settings_modal.is_lan_active() {
+            return;
+        }
+        let Some(editor) = self.editors.active() else {
+            return;
+        };
+        if editor.document().scheme != "file" {
+            return;
+        }
+        let path = editor.document().path.clone();
+        let Some(rel) = self.collab_relative_path(&path) else {
+            return;
+        };
+        let content = editor.document().lines.join("\n");
+        let primary = editor.selection().head;
+        let selections: Vec<hive_collab::SelectionRange> = editor
+            .selections
+            .iter()
+            .filter(|sel| !sel.is_empty())
+            .map(|sel| {
+                let s = sel.start();
+                let e = sel.end();
+                hive_collab::SelectionRange {
+                    start_line: s.line as u32,
+                    start_col: s.column as u32,
+                    end_line: e.line as u32,
+                    end_col: e.column as u32,
+                }
+            })
+            .collect();
+        let top_line = (editor.scroll.top / 20.0).max(0.0) as u32;
+        self.settings_modal.sync_local_live_buffer(&rel, &content);
+        self.settings_modal.sync_local_presence(
+            rel,
+            primary.line as u32,
+            primary.column as u32,
+            selections,
+            top_line,
+        );
     }
 
     /// The line decorations lane with the folding control of a region starting on `index`, collapsed or not

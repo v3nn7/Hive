@@ -86,6 +86,7 @@ pub struct CollabHost {
     endpoint: Endpoint,
     stopped: Arc<AtomicBool>,
     presence_bcast: broadcast::Sender<(String, PresenceUpdate)>,
+    live_bcast: broadcast::Sender<(String, ControlMessage)>,
     _advertiser: Option<DiscoveryAdvertiser>,
 }
 
@@ -407,6 +408,7 @@ impl CollabHost {
 
         let (sync_bcast, _) = broadcast::channel::<(String, MemorySyncMsg)>(256);
         let (presence_bcast, _) = broadcast::channel::<(String, PresenceUpdate)>(256);
+        let (live_bcast, _) = broadcast::channel::<(String, ControlMessage)>(256);
         let stopped = Arc::new(AtomicBool::new(false));
         let host_known = Arc::new(Mutex::new(HashMap::<String, String>::new()));
         if let Some(root) = workspace_root.as_deref() {
@@ -422,7 +424,7 @@ impl CollabHost {
             tokio::spawn(async move {
                 let mut stats = seed_stats;
                 let mut version = ver;
-                let mut interval = tokio::time::interval(Duration::from_millis(33));
+                let mut interval = tokio::time::interval(Duration::from_millis(30));
                 loop {
                     interval.tick().await;
                     if watch_stopped.load(Ordering::Acquire) {
@@ -447,6 +449,7 @@ impl CollabHost {
         let accept_tx = event_tx;
         let accept_bcast = sync_bcast;
         let accept_presence = presence_bcast.clone();
+        let accept_live = live_bcast.clone();
         let accept_known = host_known;
         tokio::spawn(async move {
             while let Some(incoming) = accept_endpoint.accept().await {
@@ -455,6 +458,7 @@ impl CollabHost {
                 let ws_root = workspace_root.clone();
                 let bcast = accept_bcast.clone();
                 let pbcast = accept_presence.clone();
+                let lbcast = accept_live.clone();
                 let known = accept_known.clone();
                 tokio::spawn(async move {
                     let conn = match incoming.await {
@@ -518,19 +522,40 @@ impl CollabHost {
                         .await;
                     }
 
-                    // Forward realtime host & peer file changes to this peer.
+                    // Forward realtime host & peer file changes and live unsaved buffer edits to this peer.
                     let mut peer_rx = bcast.subscribe();
+                    let mut live_rx = lbcast.subscribe();
                     let writer_peer_id = peer_id.clone();
                     let writer_task = tokio::spawn(async move {
-                        while let Ok((origin, msg)) = peer_rx.recv().await {
-                            if origin == writer_peer_id {
-                                continue;
-                            }
-                            if write_control_frame(&mut send, &ControlMessage::MemorySync(msg))
-                                .await
-                                .is_err()
-                            {
-                                break;
+                        loop {
+                            tokio::select! {
+                                res = peer_rx.recv() => match res {
+                                    Ok((origin, msg)) => {
+                                        if origin == writer_peer_id {
+                                            continue;
+                                        }
+                                        if write_control_frame(&mut send, &ControlMessage::MemorySync(msg))
+                                            .await
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                                    Err(broadcast::error::RecvError::Closed) => break,
+                                },
+                                res = live_rx.recv() => match res {
+                                    Ok((origin, msg)) => {
+                                        if origin == writer_peer_id {
+                                            continue;
+                                        }
+                                        if write_control_frame(&mut send, &msg).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                                    Err(broadcast::error::RecvError::Closed) => break,
+                                },
                             }
                         }
                     });
@@ -566,7 +591,7 @@ impl CollabHost {
                         }
                     });
 
-                    // Receive realtime file edits from this peer, write locally, and fan out to others.
+                    // Receive realtime file edits and live unsaved buffers from this peer and fan out to others.
                     while let Ok(Some(msg)) = read_control_frame(&mut recv).await {
                         match msg {
                             ControlMessage::MemorySync(file) => {
@@ -577,9 +602,27 @@ impl CollabHost {
                                             "{label}: {}",
                                             file.relative_path
                                         )));
+                                        let _ = tx.send(CollabEvent::Control(
+                                            ControlMessage::MemorySync(file.clone()),
+                                        ));
                                         let _ = bcast.send((peer_id.clone(), file));
                                     }
                                 }
+                            }
+                            ControlMessage::LiveBuffer {
+                                relative_path,
+                                content,
+                                version,
+                                ..
+                            } => {
+                                let stamped = ControlMessage::LiveBuffer {
+                                    peer_id: peer_id.clone(),
+                                    relative_path,
+                                    content,
+                                    version,
+                                };
+                                let _ = lbcast.send((peer_id.clone(), stamped.clone()));
+                                let _ = tx.send(CollabEvent::Control(stamped));
                             }
                             other => {
                                 let _ = tx.send(CollabEvent::Control(other));
@@ -604,6 +647,7 @@ impl CollabHost {
             endpoint,
             stopped,
             presence_bcast,
+            live_bcast,
             _advertiser: advertiser,
         })
     }
@@ -611,6 +655,17 @@ impl CollabHost {
     /// Broadcasts a 30 Hz cursor/selection/typing `PresenceUpdate` datagram to all peers.
     pub fn broadcast_presence(&self, update: PresenceUpdate) {
         let _ = self.presence_bcast.send(("host".to_string(), update));
+    }
+
+    /// Broadcasts a live unsaved buffer edit from the host to all connected peers.
+    pub fn broadcast_live_buffer(&self, relative_path: String, content: String, version: u64) {
+        let msg = ControlMessage::LiveBuffer {
+            peer_id: "host".to_string(),
+            relative_path,
+            content,
+            version,
+        };
+        let _ = self.live_bcast.send(("host".to_string(), msg));
     }
 
     /// Returns the direct join link (`hive://<ip>:<port>?pin=<6-digit-pin>`).
@@ -658,16 +713,43 @@ impl CollabHost {
 pub struct CollabClient {
     pub server_addr: SocketAddr,
     pub endpoint: Endpoint,
+    pub peer_id: String,
+    pub display_name: String,
+    pub color_rgb: u32,
+    out_tx: tokio::sync::mpsc::UnboundedSender<ControlMessage>,
+    presence_tx: tokio::sync::mpsc::UnboundedSender<PresenceUpdate>,
 }
 
 impl CollabClient {
     /// Creates a client endpoint ready to pair with `server_addr`.
     pub fn new(server_addr: SocketAddr, expected_fingerprint: Option<String>) -> Result<Self> {
         let endpoint = create_client_endpoint(expected_fingerprint)?;
+        let (out_tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (presence_tx, _) = tokio::sync::mpsc::unbounded_channel();
         Ok(Self {
             server_addr,
             endpoint,
+            peer_id: String::new(),
+            display_name: String::new(),
+            color_rgb: 0x38bdf8,
+            out_tx,
+            presence_tx,
         })
+    }
+
+    /// Sends a live cursor/selection/typing presence update over QUIC datagrams.
+    pub fn send_presence(&self, update: PresenceUpdate) {
+        let _ = self.presence_tx.send(update);
+    }
+
+    /// Sends a live unsaved in-memory buffer edit to the host (which relays it to all peers).
+    pub fn send_live_buffer(&self, relative_path: String, content: String, version: u64) {
+        let _ = self.out_tx.send(ControlMessage::LiveBuffer {
+            peer_id: self.peer_id.clone(),
+            relative_path,
+            content,
+            version,
+        });
     }
 
     /// Connects to a host via `hive://<ip>:<port>?pin=<6-digit-pin>`, pairs, and syncs
@@ -696,7 +778,7 @@ impl CollabClient {
         let hs = Handshake {
             protocol_version: PROTOCOL_VERSION,
             peer_id: peer_id.clone(),
-            display_name,
+            display_name: display_name.clone(),
             pin,
             cert_fingerprint: String::new(),
         };
@@ -710,6 +792,7 @@ impl CollabClient {
             let _ = event_tx.send(CollabEvent::Status(format!("Pairing rejected: {reason}")));
             anyhow::bail!("pairing rejected: {reason}");
         }
+        let assigned_color = reply.assigned_color_rgb;
         let ws_name = if reply.workspace_name.trim().is_empty() {
             "shared-workspace".to_string()
         } else {
@@ -730,16 +813,46 @@ impl CollabClient {
         });
         let _ = std::fs::create_dir_all(&dest_dir);
 
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<ControlMessage>();
+        let (presence_tx, mut presence_rx) = tokio::sync::mpsc::unbounded_channel::<PresenceUpdate>();
+
         let tx = event_tx.clone();
         let endpoint_for_loop = endpoint.clone();
-        let conn_for_loop = conn;
+        let conn_for_loop = conn.clone();
         let client_known = Arc::new(Mutex::new(HashMap::<String, String>::new()));
         let watch_root = dest_dir.clone();
         let watch_known = client_known.clone();
         let watch_tx = event_tx.clone();
+        let out_tx_for_loop = out_tx.clone();
+
+        // Receive 30 Hz presence datagrams from host & other peers.
+        let p_recv_conn = conn.clone();
+        let p_recv_tx = event_tx.clone();
+        let p_recv_self_id = peer_id.clone();
+        let p_recv_task = tokio::spawn(async move {
+            while let Ok(bytes) = p_recv_conn.read_datagram().await {
+                if let Ok(update) = decode_frame::<PresenceUpdate>(FrameKind::Presence, &bytes) {
+                    if update.peer_id != p_recv_self_id {
+                        let _ = p_recv_tx.send(CollabEvent::Presence(update));
+                    }
+                }
+            }
+        });
+
+        // Send outbound 30 Hz presence datagrams to host.
+        let p_send_conn = conn;
+        let p_send_task = tokio::spawn(async move {
+            while let Some(update) = presence_rx.recv().await {
+                if let Ok(frame) = encode_frame(FrameKind::Presence, &update) {
+                    if p_send_conn.send_datagram(frame.into()).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
         tokio::spawn(async move {
             let _keep_alive = (endpoint_for_loop, conn_for_loop);
-            let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<ControlMessage>();
             let writer_task = tokio::spawn(async move {
                 while let Some(msg) = out_rx.recv().await {
                     if write_control_frame(&mut send, &msg).await.is_err() {
@@ -763,6 +876,9 @@ impl CollabClient {
                                     "{label}: {}",
                                     file.relative_path
                                 )));
+                                let _ = tx.send(CollabEvent::Control(
+                                    ControlMessage::MemorySync(file),
+                                ));
                             }
                         }
                     }
@@ -778,13 +894,13 @@ impl CollabClient {
                             let wr = watch_root.clone();
                             let wk = watch_known.clone();
                             let wtx = watch_tx.clone();
-                            let wout = out_tx.clone();
+                            let wout = out_tx_for_loop.clone();
                             watcher_task = Some(tokio::spawn(async move {
                                 let mut stats = HashMap::new();
                                 let mut version = 0u64;
                                 // Seed stats from already-synced files so we don't echo them back.
                                 let _ = poll_workspace_changes(&wr, &mut stats, &wk, &mut version);
-                                let mut interval = tokio::time::interval(Duration::from_millis(33));
+                                let mut interval = tokio::time::interval(Duration::from_millis(30));
                                 loop {
                                     interval.tick().await;
                                     if wout.is_closed() {
@@ -814,6 +930,8 @@ impl CollabClient {
             if let Some(wt) = watcher_task {
                 wt.abort();
             }
+            p_recv_task.abort();
+            p_send_task.abort();
             writer_task.abort();
             let _ = tx.send(CollabEvent::Status("Disconnected from LAN host".to_string()));
         });
@@ -821,6 +939,11 @@ impl CollabClient {
         Ok(Self {
             server_addr,
             endpoint,
+            peer_id,
+            display_name,
+            color_rgb: assigned_color,
+            out_tx,
+            presence_tx,
         })
     }
 

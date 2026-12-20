@@ -811,6 +811,7 @@ impl Render for Workbench {
                 "Opened synced workspace '{ws_name}' ({file_count} files)"
             );
         }
+        self.apply_pending_collab_edits();
         if self.settings_modal.is_lan_active() {
             static LAN_TICK_RUNNING: std::sync::atomic::AtomicBool =
                 std::sync::atomic::AtomicBool::new(false);
@@ -826,7 +827,7 @@ impl Render for Workbench {
                 let tick_view = cx.entity().downgrade();
                 cx.spawn(async move |_, cx| {
                     loop {
-                        cx.background_executor().timer(std::time::Duration::from_millis(120)).await;
+                        cx.background_executor().timer(std::time::Duration::from_millis(30)).await;
                         let keep_going = tick_view
                             .update(cx, |workbench, cx| {
                                 let mut dirty = workbench.settings_modal.poll_lan_events();
@@ -846,6 +847,10 @@ impl Render for Workbench {
                                     );
                                     dirty = true;
                                 }
+                                if workbench.apply_pending_collab_edits() {
+                                    dirty = true;
+                                }
+                                workbench.broadcast_active_collab_state();
                                 if dirty {
                                     cx.notify();
                                 }

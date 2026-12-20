@@ -323,6 +323,65 @@ impl HiveSettingsModalState {
         self.lan_runtime.lock().ok().map_or(0, |rt| rt.peer_count())
     }
 
+    /// Broadcasts the active editor's live buffer text if it changed since the last send.
+    pub fn sync_local_live_buffer(&self, relative_path: &str, content: &str) {
+        if let Ok(mut rt) = self.lan_runtime.lock() {
+            rt.broadcast_live_buffer_if_changed(relative_path, content);
+        }
+    }
+
+    /// Broadcasts the active editor's cursor, selection, and viewport position (~25 Hz throttled).
+    pub fn sync_local_presence(
+        &self,
+        relative_path: String,
+        cursor_line: u32,
+        cursor_col: u32,
+        selections: Vec<hive_collab::SelectionRange>,
+        viewport_top_line: u32,
+    ) {
+        if let Ok(mut rt) = self.lan_runtime.lock() {
+            rt.broadcast_local_presence(
+                relative_path,
+                cursor_line,
+                cursor_col,
+                selections,
+                viewport_top_line,
+            );
+        }
+    }
+
+    /// Drains remote live buffer edits waiting to be applied to open editor tabs.
+    pub fn take_pending_live_edits(&self) -> Vec<(String, String)> {
+        self.lan_runtime
+            .lock()
+            .ok()
+            .map(|mut rt| rt.take_pending_live_edits())
+            .unwrap_or_default()
+    }
+
+    /// Returns owned snapshots of remote peer cursors/selections in `relative_path`.
+    pub fn remote_presences_in_file(
+        &self,
+        relative_path: &str,
+    ) -> Vec<(hive_collab::PresenceUpdate, bool)> {
+        let Ok(rt) = self.lan_runtime.lock() else {
+            return Vec::new();
+        };
+        let now = std::time::Instant::now();
+        rt.remote_presences_in_file(relative_path)
+            .into_iter()
+            .map(|entry| (entry.update.clone(), entry.is_dimmed(now)))
+            .collect()
+    }
+
+    /// Returns the latest unsaved remote live buffer text cached for `relative_path`, if any.
+    pub fn remote_live_buffer(&self, relative_path: &str) -> Option<String> {
+        self.lan_runtime
+            .lock()
+            .ok()
+            .and_then(|rt| rt.live_buffer(relative_path).map(str::to_string))
+    }
+
     /// Returns the real LAN status string when hosting or connected.
     pub fn poll_lan_events(&mut self) -> bool {
         let Ok(mut rt) = self.lan_runtime.lock() else {
