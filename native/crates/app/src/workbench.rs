@@ -804,7 +804,7 @@ impl Render for Workbench {
         self.settings_modal.poll_lan_events();
         if let Some((ws_name, dest_dir, file_count)) = self.settings_modal.take_synced_workspace() {
             let _ = std::fs::create_dir_all(&dest_dir);
-            let workspace = crate::workspace::Workspace::open(dest_dir.clone());
+            let workspace = config::workspace::Workspace::open(dest_dir.clone());
             self.folder = Some(crate::explorer::FileTree::new(workspace, self.settings.clone()));
             self.hive_ai.workspace_root = Some(dest_dir);
             self.settings_modal.status_message = format!(
@@ -835,7 +835,7 @@ impl Render for Workbench {
                                 {
                                     let _ = std::fs::create_dir_all(&dest_dir);
                                     let workspace =
-                                        crate::workspace::Workspace::open(dest_dir.clone());
+                                        config::workspace::Workspace::open(dest_dir.clone());
                                     workbench.folder = Some(crate::explorer::FileTree::new(
                                         workspace,
                                         workbench.settings.clone(),
