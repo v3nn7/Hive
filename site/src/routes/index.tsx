@@ -20,8 +20,8 @@ export const Route = createFileRoute("/")({
   head: () =>
     pageHead(
       "/",
-      "Hive: Visual Studio Code, Rebuilt in Rust",
-      "Download Hive, a native Rust and GPUI code editor for macOS, Linux and Windows. Keep your VS Code settings, keyboard shortcuts and extensions.",
+      "Hive: Native AI Coding IDE in Rust",
+      "Download Hive, a native Rust and GPUI AI coding IDE with OpenRouter, Antigravity CLI (agy), parallel Swarm drones, Memory Graph, and zero-cloud LAN collaboration.",
     ),
   component: Page,
 });
@@ -89,7 +89,7 @@ function Page() {
           <h1
             className={`${rise} max-w-[460px] text-[22px]/[1.2] font-medium tracking-[-0.026em] [animation-delay:60ms]`}
           >
-            Visual Studio Code, rebuilt in{" "}
+            Native AI coding IDE, built in{" "}
             <span className="group/rust inline-flex items-baseline gap-[0.2em] whitespace-nowrap text-rust">
               <RustMark className="size-[0.95em] self-center transition-transform duration-700 ease-out-expo group-hover/rust:rotate-90 motion-reduce:transition-none" />
               Rust
@@ -98,9 +98,10 @@ function Page() {
           <p
             className={`${rise} mt-2 max-w-[460px] text-lg/[1.4] tracking-[-0.014em] text-muted [animation-delay:120ms]`}
           >
-            Your VS Code extensions, settings and shortcuts, in a native app that opens in{" "}
-            <b className="font-medium text-fg">under a second</b> and uses{" "}
-            <b className="font-medium text-fg">a fifth of the peak memory</b>.
+            Obsidian &amp; amber workspace powered by{" "}
+            <b className="font-medium text-fg">OpenRouter &amp; agy CLI</b>, parallel{" "}
+            <b className="font-medium text-fg">Swarm drones</b>, and{" "}
+            <b className="font-medium text-fg">zero-cloud LAN collaboration</b>.
           </p>
           <p className={`${rise} mt-8 flex flex-wrap gap-2.5 [animation-delay:180ms]`}>
             {platforms.map((platform) => (
@@ -151,7 +152,7 @@ function Page() {
             <a href={latest} className="text-fg/70 underline-offset-3 hover:underline">
               All downloads
             </a>{" "}
-            · Free and open source, Apache-2.0. Extensions from Open VSX.
+            · Free and open source, MPL-2.0. Extensions from Open VSX.
           </p>
         </section>
 
@@ -159,17 +160,19 @@ function Page() {
 
         <section className="mt-[38px] ml-(--indent) max-w-[620px] space-y-[19px] tracking-[-0.012em]">
           <p>
-            Hive is VS Code 1.151.0 as a native app in Rust on GPUI. The workbench, editor and
-            services are Rust; extensions run unchanged in VS Code's own extension host, on Bun.
+            Hive is a native Rust and GPUI coding IDE designed for single-agent planning and
+            parallel swarm execution — with real-time token streaming, separate Single and Swarm
+            model IDs, and an autonomous AFK Improve Loop.
           </p>
           <p>
-            Same look, keyboard, mouse, settings and extension API, checked part by part against the
-            upstream source: 414 of 442 covered parts match VS Code 1:1. AI features, Microsoft
-            services, telemetry and remote are left out on purpose.
+            Includes 15 workspace-scoped tools (file read/write/replace/search, terminal, LSP
+            diagnostics, git diff, memory notes, image generation, and orchestrator-only{" "}
+            <code>spawn_drones</code>) guarded by Turbo Mode confirmation policies.
           </p>
           <p>
-            Not a fork: the repository holds the port only, and VS Code is a plain checkout of its
-            release tag that the build reads and never edits.
+            Collaborate over local Wi-Fi with zero cloud via <code>hive-collab</code>: mDNS
+            discovery, QUIC TLS 1.3, 6-digit PIN pairing, ~25 Hz live cursors, Follow Mode, and
+            strict host-only OpenRouter API key isolation.
           </p>
         </section>
       </main>
