@@ -263,6 +263,12 @@ impl HiveSettingsModalState {
         });
     }
 
+    /// Returns the active LAN join URI when hosting, or `None` when idle.
+    pub fn join_link(&self) -> Option<String> {
+        self.lan_hosting
+            .then(|| format!("hive://join/local?pin={}", self.lan_pin))
+    }
+
     /// Applies an event to modal and Hive AI state.
     ///
     /// Returns `true` when state changed and the workbench should repaint.
@@ -353,8 +359,8 @@ impl HiveSettingsModalState {
                 true
             }
             SettingsModalEvent::CopyJoinLink => {
-                self.status_message = if self.lan_hosting {
-                    format!("Join link ready: hive://join/local?pin={}", self.lan_pin)
+                self.status_message = if let Some(link) = self.join_link() {
+                    format!("Copied to clipboard: {link}")
                 } else {
                     "Start LAN host to generate a join link".to_string()
                 };

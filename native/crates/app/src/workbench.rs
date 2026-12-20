@@ -795,7 +795,16 @@ impl Render for Workbench {
             let view = cx.entity().downgrade();
             let on_event = move |event: hive_settings_modal::SettingsModalEvent, window: &mut Window, cx: &mut gpui::App| {
                 let _ = view.update(cx, |workbench, cx| {
+                    let is_copy_join_link = matches!(
+                        event,
+                        hive_settings_modal::SettingsModalEvent::CopyJoinLink
+                    );
                     if workbench.settings_modal.apply_event(event, &mut workbench.hive_ai) {
+                        if is_copy_join_link
+                            && let Some(link) = workbench.settings_modal.join_link()
+                        {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(link));
+                        }
                         workbench.hive_ai_panel.settings.sync_from(&workbench.hive_ai.config);
                         cx.notify();
                     }
