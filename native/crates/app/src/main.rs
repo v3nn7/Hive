@@ -275,6 +275,8 @@ fn main() -> anyhow::Result<()> {
         }
         Err(error) => anyhow::bail!(error),
     };
+    let mut parsed = parsed;
+    parsed.positional.retain(|arg| !arg.starts_with("hive://"));
     let positional = &parsed.positional;
     // windowsMainService.ts keeps the path as given (no realpath), so /var stays /var on macOS; a file path alone
     // opens an empty window with the file.
