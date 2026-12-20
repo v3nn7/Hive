@@ -13,6 +13,7 @@ pub mod transport;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -83,6 +84,8 @@ pub struct CollabHost {
     pub cert_fingerprint: String,
     pub session: Arc<Mutex<SessionState>>,
     endpoint: Endpoint,
+    stopped: Arc<AtomicBool>,
+    presence_bcast: broadcast::Sender<(String, PresenceUpdate)>,
     _advertiser: Option<DiscoveryAdvertiser>,
 }
 
@@ -403,6 +406,8 @@ impl CollabHost {
         });
 
         let (sync_bcast, _) = broadcast::channel::<(String, MemorySyncMsg)>(256);
+        let (presence_bcast, _) = broadcast::channel::<(String, PresenceUpdate)>(256);
+        let stopped = Arc::new(AtomicBool::new(false));
         let host_known = Arc::new(Mutex::new(HashMap::<String, String>::new()));
         if let Some(root) = workspace_root.as_deref() {
             let mut seed_stats = HashMap::new();
@@ -413,14 +418,14 @@ impl CollabHost {
             let watch_known = host_known.clone();
             let watch_bcast = sync_bcast.clone();
             let watch_tx = event_tx.clone();
-            let watch_endpoint = endpoint.clone();
+            let watch_stopped = stopped.clone();
             tokio::spawn(async move {
                 let mut stats = seed_stats;
                 let mut version = ver;
                 let mut interval = tokio::time::interval(Duration::from_millis(33));
                 loop {
                     interval.tick().await;
-                    if watch_endpoint.close_reason().is_some() {
+                    if watch_stopped.load(Ordering::Acquire) {
                         break;
                     }
                     let changes =
@@ -441,6 +446,7 @@ impl CollabHost {
         let accept_session = session.clone();
         let accept_tx = event_tx;
         let accept_bcast = sync_bcast;
+        let accept_presence = presence_bcast.clone();
         let accept_known = host_known;
         tokio::spawn(async move {
             while let Some(incoming) = accept_endpoint.accept().await {
@@ -448,6 +454,7 @@ impl CollabHost {
                 let tx = accept_tx.clone();
                 let ws_root = workspace_root.clone();
                 let bcast = accept_bcast.clone();
+                let pbcast = accept_presence.clone();
                 let known = accept_known.clone();
                 tokio::spawn(async move {
                     let conn = match incoming.await {
@@ -528,13 +535,33 @@ impl CollabHost {
                         }
                     });
 
-                    // Receive 30 Hz unreliable presence datagrams from this peer.
+                    // Receive 30 Hz unreliable presence datagrams from this peer & relay to others.
                     let dgram_conn = conn.clone();
                     let dgram_tx = tx.clone();
+                    let dgram_bcast = pbcast.clone();
+                    let dgram_peer_id = peer_id.clone();
                     let dgram_task = tokio::spawn(async move {
                         while let Ok(bytes) = dgram_conn.read_datagram().await {
                             if let Ok(update) = decode_frame::<PresenceUpdate>(FrameKind::Presence, &bytes) {
+                                let _ = dgram_bcast.send((dgram_peer_id.clone(), update.clone()));
                                 let _ = dgram_tx.send(CollabEvent::Presence(update));
+                            }
+                        }
+                    });
+
+                    // Forward 30 Hz presence datagrams from host & other peers to this peer.
+                    let p_send_conn = conn.clone();
+                    let mut p_rx = pbcast.subscribe();
+                    let p_peer_id = peer_id.clone();
+                    let p_writer_task = tokio::spawn(async move {
+                        while let Ok((origin, update)) = p_rx.recv().await {
+                            if origin == p_peer_id {
+                                continue;
+                            }
+                            if let Ok(frame) = encode_frame(FrameKind::Presence, &update) {
+                                if p_send_conn.send_datagram(frame.into()).is_err() {
+                                    break;
+                                }
                             }
                         }
                     });
@@ -561,6 +588,7 @@ impl CollabHost {
                     }
                     writer_task.abort();
                     dgram_task.abort();
+                    p_writer_task.abort();
                     let _ = tx.send(CollabEvent::PeerLeft {
                         peer_id,
                         reason: Some("disconnected".to_string()),
@@ -574,8 +602,15 @@ impl CollabHost {
             cert_fingerprint,
             session,
             endpoint,
+            stopped,
+            presence_bcast,
             _advertiser: advertiser,
         })
+    }
+
+    /// Broadcasts a 30 Hz cursor/selection/typing `PresenceUpdate` datagram to all peers.
+    pub fn broadcast_presence(&self, update: PresenceUpdate) {
+        let _ = self.presence_bcast.send(("host".to_string(), update));
     }
 
     /// Returns the direct join link (`hive://<ip>:<port>?pin=<6-digit-pin>`).
@@ -612,8 +647,9 @@ impl CollabHost {
             .collect()
     }
 
-    /// Cleanly closes the host QUIC endpoint.
+    /// Cleanly closes the host QUIC endpoint and stops the 30 Hz watcher.
     pub fn stop(self) {
+        self.stopped.store(true, Ordering::Release);
         self.endpoint.close(0u32.into(), b"host stopped");
     }
 }
