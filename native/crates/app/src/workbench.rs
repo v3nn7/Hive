@@ -2371,6 +2371,48 @@ impl Workbench {
             let (aria_level, aria_expanded) = (row.depth, (row.is_dir || row.has_nests).then_some(row.expanded));
             let path = row.path;
             let is_dir = row.is_dir;
+            // Remote LAN collaborators present on this file or anywhere inside this folder.
+            let remote_presences = self.collab_remote_presences_for_path(&path, is_dir);
+            let peer_hint = remote_presences
+                .iter()
+                .map(|(update, _)| format!("{} (line {})", update.display_name, update.cursor_line + 1))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let presence_badges: Vec<gpui::AnyElement> = remote_presences
+                .iter()
+                .take(3)
+                .map(|(update, dimmed)| {
+                    let initial = update
+                        .display_name
+                        .chars()
+                        .next()
+                        .map(|c| c.to_uppercase().collect::<String>())
+                        .unwrap_or_else(|| "?".to_string());
+                    div()
+                        .flex_none()
+                        .ml(px(4.))
+                        .size(px(14.))
+                        .rounded_full()
+                        .bg(gpui::rgb(update.color_rgb))
+                        .opacity(if *dimmed { 0.4 } else { 0.95 })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(9.))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(gpui::rgb(0x111317))
+                        .child(initial)
+                        .into_any_element()
+                })
+                .collect();
+            let more_presence = (remote_presences.len() > 3).then(|| {
+                div()
+                    .flex_none()
+                    .ml(px(3.))
+                    .text_size(px(9.))
+                    .text_color(gpui::rgb(hive_theme::TEXT_MUTED))
+                    .child(format!("+{}", remote_presences.len() - 3))
+            });
             let is_edited = edited.as_ref().is_some_and(|renamed| match renamed {
                 Some(renamed) => *renamed == path || row.compressed.iter().any(|(folder, _)| folder == renamed),
                 None => row.is_new,
@@ -2447,10 +2489,16 @@ impl Workbench {
                     cx.notify();
                 }))
             };
-            let hover = self.hover_target(("explorer-hover", index), HoverContent::Text(match decoration.as_ref().and_then(|decoration| decoration.tooltip.as_deref()) {
-                // labels.ts: the title, then the decoration's tooltip.
-                Some(tooltip) => format!("{} \u{2022} {tooltip}", crate::quick_input::path_label(&path, None)),
-                None => crate::quick_input::path_label(&path, None),
+            let hover = self.hover_target(("explorer-hover", index), HoverContent::Text({
+                let base = match decoration.as_ref().and_then(|decoration| decoration.tooltip.as_deref()) {
+                    // labels.ts: the title, then the decoration's tooltip.
+                    Some(tooltip) => format!("{} \u{2022} {tooltip}", crate::quick_input::path_label(&path, None)),
+                    None => crate::quick_input::path_label(&path, None),
+                };
+                match peer_hint.is_empty() {
+                    true => base,
+                    false => format!("{base} \u{2022} {peer_hint}"),
+                }
             }), HoverOptions::mouse());
             div()
                 .id(index)
@@ -2487,6 +2535,8 @@ impl Workbench {
                             .child(div().self_start().flex_1().ml(px(label_margin)).line_height(px(label_line)).child(name))
                     }
                 })
+                .children(presence_badges)
+                .children(more_presence)
                 .children(badge)
                 .children(drone_badge)
                 .children(coverage_bars)
@@ -2825,8 +2875,56 @@ impl Workbench {
             if connected { "OpenRouter: Connected".to_owned() } else { "OpenRouter: Not Configured".to_owned() },
             if connected { hive_theme::GREEN } else { hive_theme::TEXT_DIM },
         );
-        let lan_item = make_item("LAN: Off".to_owned(), hive_theme::TEXT_DIM);
-        [
+        let (hosting, connected_label, peer_count) = self.settings_modal.lan_status_summary();
+        let remote_presences = self.settings_modal.all_remote_presences();
+        let lan_active = hosting || connected_label.is_some();
+        let lan_text = match (hosting, connected_label, peer_count) {
+            (true, _, 0) => "LAN: Hosting".to_owned(),
+            (true, _, count) => format!("LAN: Hosting \u{2022} {count} peer{}", if count == 1 { "" } else { "s" }),
+            (false, Some(label), _) => format!("LAN: {label}"),
+            (false, None, _) => "LAN: Off".to_owned(),
+        };
+        let lan_color = match (hosting, lan_active) {
+            (true, _) => hive_theme::AMBER,
+            (false, true) => hive_theme::GREEN,
+            (false, false) => hive_theme::TEXT_DIM,
+        };
+        let lan_item = div()
+            .h_full()
+            .px(px(8.))
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .border_l_1()
+            .border_color(gpui::rgb(hive_theme::BORDER))
+            .text_size(px(11.))
+            .text_color(gpui::rgb(lan_color))
+            .child(div().size(px(6.)).rounded_full().bg(gpui::rgb(lan_color)))
+            .child(lan_text);
+        let presence_entry = (!remote_presences.is_empty()).then(|| {
+            let mut item = div()
+                .h_full()
+                .px(px(8.))
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .border_l_1()
+                .border_color(gpui::rgb(hive_theme::BORDER))
+                .text_size(px(11.))
+                .text_color(gpui::rgb(hive_theme::TEXT_PRIMARY));
+            for (remote, dimmed) in remote_presences.iter().take(2) {
+                let file = remote.file_path.rsplit('/').next().filter(|name| !name.is_empty()).unwrap_or(&remote.file_path);
+                let label = format!("{} {}:{}", remote.display_name, file, remote.cursor_line + 1);
+                item = item
+                    .child(div().size(px(6.)).rounded_full().bg(gpui::rgb(remote.color_rgb)).opacity(if *dimmed { 0.4 } else { 1.0 }))
+                    .child(div().text_color(gpui::rgb(if *dimmed { hive_theme::TEXT_MUTED } else { hive_theme::TEXT_PRIMARY })).child(label));
+            }
+            if remote_presences.len() > 2 {
+                item = item.child(div().text_color(gpui::rgb(hive_theme::TEXT_MUTED)).child(format!("+{}", remote_presences.len() - 2)));
+            }
+            item
+        });
+        let mut items: Vec<(bool, gpui::AnyElement)> = [
             ("hive.swarmDrones", "Hive Swarm Drones", drones_item),
             ("hive.target", "Hive Target", target_item),
             ("hive.runtime", "Hive Runtime", pool_item),
@@ -2836,7 +2934,11 @@ impl Workbench {
         ]
         .into_iter()
         .filter_map(|(id, name, el)| self.status_bar_entry(id, name, None, false, el, cx))
-        .collect()
+        .collect();
+        if let Some(entry) = presence_entry.and_then(|item| self.status_bar_entry("hive.lanPresence", "LAN Collaborator Cursors", None, false, item, cx)) {
+            items.push(entry);
+        }
+        items
     }
 
     fn status_bar_edge_corners(&self, matches_shell: bool, window: &Window) -> Option<EdgeCorners> {

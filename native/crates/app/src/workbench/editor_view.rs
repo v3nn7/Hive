@@ -727,6 +727,23 @@ impl Workbench {
         let decoration_color = self.decoration_color(decoration.as_ref(), self.setting("workbench.editor.decorations.colors") != json!(false));
         // multiEditorTabsControl.ts: no badges in compact sticky tabs, for lack of room.
         let badge = self.decoration_badge(decoration.as_ref(), foreground).filter(|_| !compact && self.setting("workbench.editor.decorations.badges") != json!(false));
+        // Colored dots for LAN collaborators editing this file, visible in every tab across the window.
+        let presence_dots: Vec<gpui::AnyElement> = match scheme == "file" && !compact {
+            true => self
+                .collab_remote_presences_for_path(path, false)
+                .into_iter()
+                .take(4)
+                .map(|(remote, dimmed)| {
+                    let dot = div()
+                        .size(px(6.))
+                        .rounded_full()
+                        .bg(rgb(remote.color_rgb))
+                        .opacity(if dimmed { 0.35 } else { 0.95 });
+                    dot.into_any_element()
+                })
+                .collect(),
+            false => Vec::new(),
+        };
         let label = div()
             .mt(px(content_top))
             .h(px(24.))
@@ -755,7 +772,10 @@ impl Workbench {
                 // iconlabel.css `.label-description`: 0.9em at 0.7 opacity (0.95 in light themes), 0.5em after the name.
                 let opacity = if self.theme.kind == ThemeKind::Light { 0.95 } else { 0.7 };
                 super::icon_label::label_description().opacity(opacity).child(description)
-            }));
+            }))
+            .when(!presence_dots.is_empty(), |label| {
+                label.child(div().flex().flex_none().items_center().gap(px(2.)).ml(px(5.)).children(presence_dots))
+            });
         let tab_scheme = self.editors.editors[index].document().scheme.clone();
         let file_icon = match matches!(tab_scheme.as_str(), crate::notebook::NOTEBOOK_EDITOR_SCHEME | super::welcome_page::WALKTHROUGH_SCHEME) {
             // A notebook tab's icon is its notebook file's, not the focused cell's; the playground's is its page's.
@@ -2285,10 +2305,8 @@ impl Workbench {
         let word_highlights: Vec<_> = visible_model_lines.filter(|_| !stacked || focused).map_or_else(Vec::new, |(start, end)| {
             editor.highlights.iter().filter(|(line, _)| (start..=end).contains(line)).collect()
         });
-        let remote_presences: Vec<(hive_collab::PresenceUpdate, bool)> = if !in_cell && self.settings_modal.is_lan_active() && editor.document().scheme == "file" {
-            self.collab_relative_path(&editor.document().path)
-                .map(|rel| self.settings_modal.remote_presences_in_file(&rel))
-                .unwrap_or_default()
+        let remote_presences: Vec<(hive_collab::PresenceUpdate, bool)> = if !in_cell && editor.document().scheme == "file" {
+            self.collab_remote_presences_for_editor(editor)
         } else {
             Vec::new()
         };
@@ -2311,6 +2329,13 @@ impl Workbench {
                     .when_some(coverage.get(&index).and_then(|line| self.coverage_gutter(*line)), |number, gutter| number.relative().child(gutter))
                     .on_mouse_move(cx.listener(move |workbench, _: &MouseMoveEvent, _, _| workbench.testing.coverage.line_numbers_target = Some(model_id)))
                     .children(line_number_label(metrics.line_numbers, index, primary_line, editor.document().lines.len()).filter(|_| segment.first));
+                let remote_line_tint = remote_presences.iter().find_map(|(remote, dimmed)| {
+                    (remote.cursor_line as usize == index).then(|| {
+                        let mut color = rgb(remote.color_rgb);
+                        color.a = if *dimmed { 0.03 } else { 0.07 };
+                        color
+                    })
+                });
                 let mut current_line = div().absolute().inset_0();
                 if line_highlight && all_empty && (0..selections.len()).any(|cursor_index| editor.head_view_line(cursor_index) == view_line) {
                     if let Some(background) = colors.line_background {
@@ -2649,12 +2674,13 @@ impl Workbench {
                             .absolute()
                             .top_0()
                             .left(px(rleft))
-                            .w(px(2.))
+                            .w(px(3.))
                             .h(px(metrics.line_height))
+                            .rounded(px(1.))
                             .opacity(opacity)
                             .bg(rcolor),
                     );
-                    let pill_x = rleft - scroll_left - shift + 3.;
+                    let pill_x = rleft - scroll_left - shift + 4.;
                     if pill_x >= -4. {
                         let label = if remote.is_typing && !*dimmed {
                             format!("{} ·", remote.display_name)
@@ -2811,6 +2837,7 @@ impl Workbench {
                     .h(px(metrics.line_height))
                     .relative()
                     .flex()
+                    .when_some(remote_line_tint, |row, tint| row.bg(tint))
                     .when(settings_file, |row| row.on_mouse_move(cx.listener(move |workbench, _: &MouseMoveEvent, window, cx| workbench.edit_setting_mouse_moved(model_id, index, window, cx))))
                     .children(self.diff_margin(editor, index, metrics))
                     .child(
@@ -2838,29 +2865,56 @@ impl Workbench {
 
     /// Converts an editor file path into a forward-slash workspace-relative path for LAN collab.
     pub(super) fn collab_relative_path(&self, path: &std::path::Path) -> Option<String> {
-        let root = self
+        let mut roots: Vec<&std::path::Path> = self
             .folder
             .as_ref()
-            .and_then(|f| f.workspace.folders.first())
-            .and_then(|wf| wf.local_path())
-            .or(self.hive_ai.workspace_root.as_deref())?;
-        if let Ok(rel) = path.strip_prefix(root) {
-            return Some(rel.to_string_lossy().replace('\\', "/"));
+            .into_iter()
+            .flat_map(|f| f.workspace.folders.iter())
+            .filter_map(|wf| wf.local_path())
+            .collect();
+        if let Some(root) = self.hive_ai.workspace_root.as_deref() {
+            roots.push(root);
         }
-        #[cfg(target_os = "windows")]
-        {
-            let p_str = path.to_string_lossy().replace('/', "\\");
-            let mut r_str = root.to_string_lossy().replace('/', "\\");
-            if !r_str.ends_with('\\') {
-                r_str.push('\\');
-            }
-            if p_str.len() >= r_str.len()
-                && p_str[..r_str.len()].eq_ignore_ascii_case(&r_str)
-            {
-                return Some(p_str[r_str.len()..].replace('\\', "/"));
-            }
+        roots.into_iter().find_map(|root| relative_to_collab_root(path, root))
+    }
+
+    /// Returns remote LAN peers editing `relative_path` (or inside it when `is_dir`).
+    pub(super) fn collab_remote_presences_in_relative(&self, relative_path: &str, is_dir: bool) -> Vec<(hive_collab::PresenceUpdate, bool)> {
+        if !self.settings_modal.is_lan_active() {
+            return Vec::new();
         }
-        None
+        let relative_path = hive_collab::presence::normalize_rel_path(relative_path);
+        let all = self.settings_modal.all_remote_presences();
+        if !is_dir {
+            return all.into_iter().filter(|(update, _)| update.file_path == relative_path).collect();
+        }
+        if relative_path.is_empty() {
+            return all;
+        }
+        let prefix = format!("{relative_path}/");
+        all.into_iter().filter(|(update, _)| update.file_path == relative_path || update.file_path.starts_with(&prefix)).collect()
+    }
+
+    /// Remote LAN peers present at an Explorer or tab path (directories aggregate descendants).
+    pub(super) fn collab_remote_presences_for_path(&self, path: &std::path::Path, is_dir: bool) -> Vec<(hive_collab::PresenceUpdate, bool)> {
+        if !self.settings_modal.is_lan_active() {
+            return Vec::new();
+        }
+        let Some(rel) = self.collab_relative_path(path) else {
+            return Vec::new();
+        };
+        self.collab_remote_presences_in_relative(&rel, is_dir)
+    }
+
+    /// Remote LAN peers editing the file shown in `editor` (virtual/notebook cells excluded).
+    pub(super) fn collab_remote_presences_for_editor(&self, editor: &OpenEditor) -> Vec<(hive_collab::PresenceUpdate, bool)> {
+        if !self.settings_modal.is_lan_active() || editor.document().scheme != "file" {
+            return Vec::new();
+        }
+        let Some(rel) = self.collab_relative_path(&editor.document().path) else {
+            return Vec::new();
+        };
+        self.collab_remote_presences_in_relative(&rel, false)
     }
 
     /// Applies queued remote live buffer edits directly into matching open editor tabs.
@@ -3359,6 +3413,19 @@ impl Workbench {
             }
         }
         let bracket_color = self.color("editorOverviewRuler.bracketMatchForeground");
+        // Remote LAN collaborators' cursor lines, visible on the overview ruler even when scrolled away.
+        let remote_cursor_lines: Vec<(usize, Rgba)> = self
+            .collab_remote_presences_for_editor(editor)
+            .into_iter()
+            .map(|(remote, dimmed)| {
+                let max_line = editor.document().lines.len().saturating_sub(1);
+                let line = (remote.cursor_line as usize).min(max_line);
+                let view_line = editor.position_view_line(Position { line, column: 0 }, false);
+                let mut color = rgb(remote.color_rgb);
+                color.a = if dimmed { 0.35 } else { 0.9 };
+                (view_line, color)
+            })
+            .collect();
         // decorationsOverviewRuler.ts onCursorStateChanged: the cursor colors, each at 70% opacity.
         let ruler_color = |key: &str| self.theme.color(key).map(|color| Rgba { a: color.a * 0.7, ..color });
         let mut cursors = Vec::new();
@@ -3507,6 +3574,13 @@ impl Workbench {
                 }
                 if let Some((start, end, color)) = previous {
                     paint(window, lanes.full_x, start, lanes.full_width, end - start, color);
+                }
+                // Remote LAN collaborator cursors: a brighter 3px mark in the right lane.
+                let remote_height = (3. * scale).floor();
+                let remote_half = (remote_height / 2.).floor();
+                for (line, color) in &remote_cursor_lines {
+                    let y1 = (line_top(*line) * ratio).floor().clamp(remote_half, (canvas_height - remote_half).max(remote_half)) - remote_half;
+                    paint(window, lanes.right_x, y1, lanes.right_width, remote_height, *color);
                 }
                 // A 1px canvas stroke along x = 0 and y = 0 covers half of the first device column and row.
                 if let Some(border) = border {
@@ -3959,6 +4033,25 @@ pub(super) fn selected_columns(selection: Selection, line: usize, text: &str) ->
     let first = if line == start.line { start.column } else { 0 };
     let last = if line == end.line { end.column } else { text.chars().count() };
     Some((first, last, line < end.line))
+}
+
+/// Strips a workspace folder root from `path`, normalizing Windows separators and case.
+fn relative_to_collab_root(path: &std::path::Path, root: &std::path::Path) -> Option<String> {
+    if let Ok(rel) = path.strip_prefix(root) {
+        return Some(hive_collab::presence::normalize_rel_path(&rel.to_string_lossy()));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let p_str = path.to_string_lossy().replace('/', "\\");
+        let mut r_str = root.to_string_lossy().replace('/', "\\");
+        if !r_str.ends_with('\\') {
+            r_str.push('\\');
+        }
+        if p_str.len() >= r_str.len() && p_str[..r_str.len()].eq_ignore_ascii_case(&r_str) {
+            return Some(hive_collab::presence::normalize_rel_path(&p_str[r_str.len()..]));
+        }
+    }
+    None
 }
 
 /// mouseHandler.ts `MouseDownState` of a left or middle press that selects: its click count, and whether it started

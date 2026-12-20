@@ -125,13 +125,27 @@ fn designated_requirement(bundle: &Path) -> anyhow::Result<String> {
     output.lines().find_map(|line| line.trim_start_matches("# ").strip_prefix("designated => ")).map(str::to_owned).context("codesign printed no designated requirement")
 }
 
+/// The delta-update watchdog shipped with the app (`resources/app/updater/hive-updater.exe` on Windows). None on
+/// installs from before it shipped and on macOS, whose updates stay full zips swapped by ShipIt; both fall back to
+/// the full download.
+#[cfg(windows)]
+pub fn patch_helper(bundle: &Path) -> Option<PathBuf> {
+    let helper = bundle.join("resources/app/updater/hive-updater.exe");
+    helper.is_file().then_some(helper)
+}
+
+#[cfg(not(windows))]
+pub fn patch_helper(_bundle: &Path) -> Option<PathBuf> {
+    None
+}
+
 /// The helper's first argument: `hive --apply-update <pid> <staged .app> <installed .app> [--relaunch <args>...]`.
 pub const APPLY_UPDATE: &str = "--apply-update";
 
 /// Starts the helper (ShipIt) from this executable, in its own process group so it outlives the app, logging to
 /// `ShipIt_stderr.log`. With `relaunch` it starts the app again with this process's arguments.
 #[cfg(unix)]
-pub fn spawn_helper(staged: &Path, installed: &Path, relaunch: bool) -> anyhow::Result<()> {
+pub fn spawn_helper(staged: &Path, installed: &Path, relaunch: bool, _patch_hash: Option<&str>, _state_dir: &Path) -> anyhow::Result<()> {
     use std::os::unix::process::CommandExt;
     let log = std::fs::OpenOptions::new().create(true).append(true).open(shipit_dir().join("ShipIt_stderr.log"))?;
     let mut command = Command::new(std::env::current_exe()?);
@@ -169,9 +183,13 @@ pub fn apply_update(args: &[String]) -> anyhow::Result<()> {
 }
 
 /// updateService.win32.ts `doQuitAndInstall` without background updates: Restart to Update runs the downloaded user
-/// setup, detached, whose `runcode` task starts the app again once installed; a plain quit installs nothing.
+/// setup, detached, whose `runcode` task starts the app again once installed; a plain quit installs nothing. A
+/// delta patch (`.hivepatch`) goes to the watchdog (`spawn_patch_helper`) instead.
 #[cfg(windows)]
-pub fn spawn_helper(setup: &Path, _installed: &Path, relaunch: bool) -> anyhow::Result<()> {
+pub fn spawn_helper(setup: &Path, bundle: &Path, relaunch: bool, patch_hash: Option<&str>, state_dir: &Path) -> anyhow::Result<()> {
+    if setup.extension().is_some_and(|extension| extension == "hivepatch") {
+        return spawn_patch_helper(setup, bundle, relaunch, patch_hash, state_dir);
+    }
     use std::os::windows::process::CommandExt;
     use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS};
     if !relaunch {
@@ -186,6 +204,54 @@ pub fn spawn_helper(setup: &Path, _installed: &Path, relaunch: bool) -> anyhow::
         .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
         .spawn()
         .with_context(|| format!("running {}", setup.display()))?;
+    Ok(())
+}
+
+/// Starts the watchdog from a copy outside the install folder (it replaces files there, itself included): the
+/// helper waits for this process to exit, applies the patch, relaunches the app with these arguments, and records a
+/// failure in `state_dir/update/patch-failed.json` so the next check downloads the full update.
+#[cfg(windows)]
+fn spawn_patch_helper(patch: &Path, bundle: &Path, relaunch: bool, patch_hash: Option<&str>, state_dir: &Path) -> anyhow::Result<()> {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS};
+    if !relaunch {
+        return Ok(());
+    }
+    let helper = patch_helper(bundle).context("the update watchdog is missing from this install")?;
+    let scratch = std::env::temp_dir().join(format!("hive-update-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch)?;
+    let exe = scratch.join("hive-updater.exe");
+    std::fs::copy(&helper, &exe).with_context(|| format!("copying {}", helper.display()))?;
+    let log = std::env::temp_dir().join("hive-updater.log");
+    let marker = crate::update::patch_failed_marker(state_dir);
+    let mut command = Command::new(&exe);
+    command
+        .arg("--pid")
+        .arg(std::process::id().to_string())
+        .arg("--install-dir")
+        .arg(bundle)
+        .arg("--patch")
+        .arg(patch)
+        .arg("--sha256")
+        .arg(patch_hash.context("the delta patch has no SHA-256 to verify")?)
+        .arg("--exe")
+        .arg(std::env::current_exe()?)
+        .arg("--log")
+        .arg(&log)
+        .arg("--failed")
+        .arg(&marker);
+    if let Ok(cwd) = std::env::current_dir() {
+        command.arg("--cwd").arg(cwd);
+    }
+    command
+        .arg("--relaunch")
+        .args(std::env::args_os().skip(1))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
+        .spawn()
+        .with_context(|| format!("running {}", exe.display()))?;
     Ok(())
 }
 

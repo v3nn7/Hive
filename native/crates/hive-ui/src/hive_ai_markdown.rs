@@ -14,6 +14,8 @@ use gpui::{
 };
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
+use crate::hive_diff_syntax::{syntax_color, tokenize_diff_line};
+use crate::hive_text_selection::{HiveChatSelection, selectable_styled};
 use crate::hive_theme::{
     AMBER, AMBER_BRIGHT, BG_CARD, BG_EDITOR, BG_HOVER, BORDER, GREEN, TEXT_DIM, TEXT_MUTED,
     TEXT_PRIMARY,
@@ -362,25 +364,41 @@ fn heading_number(level: HeadingLevel) -> u8 {
 /// `id_prefix` uniquely identifies clickable elements (such as code block Copy buttons)
 /// within the panel so multiple messages never collide on element IDs.
 pub fn render_markdown(markdown: &str, id_prefix: &str) -> AnyElement {
-    let blocks = parse_markdown(markdown);
-    let mut code_index = 0usize;
-    render_blocks(&blocks, id_prefix, &mut code_index, 0)
-        .into_any_element()
+    let selection = HiveChatSelection::default();
+    selection.begin();
+    render_markdown_selectable(markdown, id_prefix, &selection)
 }
 
-fn render_blocks(blocks: &[MdBlock], id_prefix: &str, code_index: &mut usize, depth: usize) -> impl IntoElement {
+/// Renders Markdown with text registered in the shared chat selection.
+pub fn render_markdown_selectable(
+    markdown: &str,
+    id_prefix: &str,
+    selection: &HiveChatSelection,
+) -> AnyElement {
+    let blocks = parse_markdown(markdown);
+    let mut code_index = 0usize;
+    render_blocks(&blocks, id_prefix, &mut code_index, 0, selection).into_any_element()
+}
+
+fn render_blocks(
+    blocks: &[MdBlock],
+    id_prefix: &str,
+    code_index: &mut usize,
+    depth: usize,
+    selection: &HiveChatSelection,
+) -> impl IntoElement {
     let mut container = div().w_full().flex().flex_col().gap(px(6.));
     for block in blocks {
         let el = match block {
-            MdBlock::Heading { level, inline } => render_heading(*level, inline),
-            MdBlock::Paragraph(inline) => render_paragraph(inline),
+            MdBlock::Heading { level, inline } => render_heading(*level, inline, selection),
+            MdBlock::Paragraph(inline) => render_paragraph(inline, selection),
             MdBlock::CodeBlock { language, code } => {
                 let idx = *code_index;
                 *code_index += 1;
-                render_code_block(language, code, id_prefix, idx)
+                render_code_block(language, code, id_prefix, idx, selection)
             }
             MdBlock::List { ordered_start, items } => {
-                render_list(*ordered_start, items, id_prefix, code_index, depth)
+                render_list(*ordered_start, items, id_prefix, code_index, depth, selection)
             }
             MdBlock::Blockquote(inner) => div()
                 .w_full()
@@ -389,7 +407,7 @@ fn render_blocks(blocks: &[MdBlock], id_prefix: &str, code_index: &mut usize, de
                 .border_l_2()
                 .border_color(rgb(AMBER))
                 .text_color(rgb(TEXT_MUTED))
-                .child(render_blocks(inner, id_prefix, code_index, depth + 1))
+                .child(render_blocks(inner, id_prefix, code_index, depth + 1, selection))
                 .into_any_element(),
             MdBlock::Rule => div()
                 .w_full()
@@ -403,7 +421,7 @@ fn render_blocks(blocks: &[MdBlock], id_prefix: &str, code_index: &mut usize, de
     container
 }
 
-fn render_heading(level: u8, inline: &MdInline) -> AnyElement {
+fn render_heading(level: u8, inline: &MdInline, selection: &HiveChatSelection) -> AnyElement {
     let (size, weight) = match level {
         1 => (16., FontWeight::BOLD),
         2 => (14.5, FontWeight::BOLD),
@@ -418,17 +436,27 @@ fn render_heading(level: u8, inline: &MdInline) -> AnyElement {
         .line_height(px(size + 5.))
         .text_color(rgb(TEXT_PRIMARY))
         .font_weight(weight)
-        .child(styled)
+        .child(selectable_styled(
+            selection,
+            SharedString::from(inline.text.clone()),
+            styled,
+            "\n\n",
+        ))
         .into_any_element()
 }
 
-fn render_paragraph(inline: &MdInline) -> AnyElement {
+fn render_paragraph(inline: &MdInline, selection: &HiveChatSelection) -> AnyElement {
     div()
         .w_full()
         .text_size(px(12.5))
         .line_height(px(18.5))
         .text_color(rgb(TEXT_PRIMARY))
-        .child(styled_inline(inline, None))
+        .child(selectable_styled(
+            selection,
+            SharedString::from(inline.text.clone()),
+            styled_inline(inline, None),
+            "\n\n",
+        ))
         .into_any_element()
 }
 
@@ -438,6 +466,7 @@ fn render_list(
     id_prefix: &str,
     code_index: &mut usize,
     depth: usize,
+    selection: &HiveChatSelection,
 ) -> AnyElement {
     let mut list_el = div()
         .w_full()
@@ -480,7 +509,7 @@ fn render_list(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .child(render_blocks(&item.blocks, id_prefix, code_index, depth + 1)),
+                    .child(render_blocks(&item.blocks, id_prefix, code_index, depth + 1, selection)),
             );
 
         list_el = list_el.child(row);
@@ -489,7 +518,13 @@ fn render_list(
     list_el.into_any_element()
 }
 
-fn render_code_block(language: &str, code: &str, id_prefix: &str, idx: usize) -> AnyElement {
+fn render_code_block(
+    language: &str,
+    code: &str,
+    id_prefix: &str,
+    idx: usize,
+    selection: &HiveChatSelection,
+) -> AnyElement {
     let lang_label = if language.is_empty() {
         "text".to_string()
     } else {
@@ -540,7 +575,12 @@ fn render_code_block(language: &str, code: &str, id_prefix: &str, idx: usize) ->
         .line_height(px(16.5))
         .text_color(rgb(TEXT_PRIMARY))
         .overflow_x_hidden()
-        .child(SharedString::from(code.to_string()));
+        .child(selectable_styled(
+            selection,
+            SharedString::from(code.to_string()),
+            highlighted_code_block(language, code),
+            "\n\n",
+        ));
 
     div()
         .w_full()
@@ -555,6 +595,36 @@ fn render_code_block(language: &str, code: &str, id_prefix: &str, idx: usize) ->
         .child(header)
         .child(body)
         .into_any_element()
+}
+
+fn highlighted_code_block(language: &str, code: &str) -> StyledText {
+    let file_path = match language.to_ascii_lowercase().as_str() {
+        "rust" | "rs" => "snippet.rs",
+        "typescript" | "ts" | "tsx" => "snippet.ts",
+        "javascript" | "js" | "jsx" => "snippet.js",
+        "python" | "py" => "snippet.py",
+        "json" | "jsonc" => "snippet.json",
+        "sh" | "bash" | "shell" | "zsh" => "snippet.sh",
+        "md" | "markdown" => "snippet.md",
+        "diff" | "patch" => "snippet.rs",
+        _ => "snippet.txt",
+    };
+    let mut highlights = Vec::new();
+    let mut line_offset = 0;
+    for line in code.split_inclusive('\n') {
+        let content = line.strip_suffix('\n').unwrap_or(line);
+        let content = content.strip_suffix('\r').unwrap_or(content);
+        let mut token_offset = line_offset;
+        for token in tokenize_diff_line(content, file_path) {
+            let start = token_offset;
+            token_offset += token.text.len();
+            let mut style = HighlightStyle::default();
+            style.color = Some(rgb(syntax_color(token.kind)).into());
+            highlights.push((start..token_offset, style));
+        }
+        line_offset += line.len();
+    }
+    StyledText::new(SharedString::from(code.to_string())).with_highlights(highlights)
 }
 
 fn styled_inline(inline: &MdInline, base_weight: Option<FontWeight>) -> StyledText {

@@ -24,6 +24,16 @@ pub enum HiveAiTab {
     MemoryGraph,
 }
 
+/// Sub-tab inside the Hive AI Swarm view.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SwarmSection {
+    #[default]
+    Overview,
+    Board,
+    Members,
+    Graph,
+}
+
 /// Lifecycle state for a single drone slot in the 60-slot swarm grid.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DroneStatus {
@@ -139,6 +149,7 @@ pub struct HiveAiState {
     pub memory_graph_open: bool,
     pub memory_graph_maximized: bool,
     pub drones_expanded: bool,
+    pub swarm_section: SwarmSection,
     pub swarm_dispatch_id: u32,
     pub swarm_task: String,
     pub drones: Vec<DroneSlot>,
@@ -207,6 +218,7 @@ impl HiveAiState {
             memory_graph_open: false,
             memory_graph_maximized: false,
             drones_expanded: false,
+            swarm_section: SwarmSection::Overview,
             swarm_dispatch_id: 0,
             swarm_task: String::new(),
             drones,
@@ -389,6 +401,11 @@ impl HiveAiState {
     /// Switches between `Single`, `Swarm`, and `MemoryGraph` tabs.
     pub fn set_tab(&mut self, tab: HiveAiTab) {
         self.active_tab = tab;
+    }
+
+    /// Switches between Swarm sub-tabs.
+    pub fn set_swarm_section(&mut self, section: SwarmSection) {
+        self.swarm_section = section;
     }
 
     /// Updates the Single/Orchestrator model ID and persists `~/.hive/ai_config.json`.
@@ -1227,6 +1244,27 @@ fn format_prompt_with_file(prompt: &str, file: &ActiveFileContext) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn swarm_section_defaults_to_overview() {
+        assert_eq!(SwarmSection::default(), SwarmSection::Overview);
+        assert_eq!(HiveAiState::new().swarm_section, SwarmSection::Overview);
+        assert_eq!(HiveAiState::default().swarm_section, SwarmSection::Overview);
+    }
+
+    #[test]
+    fn set_swarm_section_switches_between_sections() {
+        let mut state = HiveAiState::new();
+        for section in [
+            SwarmSection::Board,
+            SwarmSection::Members,
+            SwarmSection::Graph,
+            SwarmSection::Overview,
+        ] {
+            state.set_swarm_section(section);
+            assert_eq!(state.swarm_section, section);
+        }
+    }
 
     #[test]
     fn poll_events_applies_deltas_usage_and_done() {

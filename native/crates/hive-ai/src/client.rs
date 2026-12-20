@@ -25,7 +25,14 @@ Core rules:
 - Whenever the user asks you to create, modify, inspect, fix, or run code or files, ALWAYS use the appropriate tool calls (e.g., write_file / replace_in_file / run_command / list_dir / read_file) instead of only pasting code blocks into chat.
 - Keep responses concise, accurate, and grounded in actual tool results. Never claim you created or edited a file unless a tool call succeeded.
 - Respect workspace boundaries (never attempt path traversal outside the workspace).
-- Respond in the same language as the user.";
+- Respond in the same language as the user.
+
+Memory notes (long-term project memory):
+- Before non-trivial work, check `.hive/memory` with `memory_read` when prior project knowledge, user preferences, or earlier decisions could matter.
+- Whenever you learn something worth remembering in future sessions — user preferences and working style, project conventions, architecture or key file facts, important decisions, bug root causes, commands/build quirks, or follow-up items — proactively save it with `memory_write` into `.hive/memory/<note_name>.md` instead of relying on the current chat to be remembered.
+- Use descriptive, stable note names (e.g. `project-overview`, `user-preferences`, `architecture`, `decisions`, `build-and-tests`) and update existing notes instead of creating duplicates. Keep notes concise, structured Markdown with one fact per bullet.
+- Never store secrets, API keys, passwords, tokens, credentials, or large raw file dumps in memory notes.
+- Briefly mention in your reply when you saved or updated a memory note.";
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const TEST_TIMEOUT: Duration = Duration::from_secs(20);

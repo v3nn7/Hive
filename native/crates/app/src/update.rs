@@ -68,6 +68,17 @@ pub enum DisablementReason {
     MissingConfiguration,
 }
 
+/// A delta patch from the running build to the feed's build (port addition, `port/notes.md` "Delta updates").
+/// `from` is the commit the patch starts from; the app only takes a patch whose `from` is its own commit.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Patch {
+    pub from: String,
+    pub from_version: Option<String>,
+    pub url: String,
+    pub sha256hash: String,
+    pub size: Option<u64>,
+}
+
 /// `IUpdate`: one build in the feed.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Update {
@@ -80,6 +91,15 @@ pub struct Update {
     /// The zip's absolute URL (a relative one in the feed resolves against the feed's).
     pub url: String,
     pub sha256hash: String,
+    /// Delta patches the feed offers beside the full download; empty for a feed without them.
+    pub patches: Vec<Patch>,
+}
+
+impl Update {
+    /// The patch from `commit` to this build, when the feed offers one for it.
+    pub fn patch_from(&self, commit: &str) -> Option<&Patch> {
+        self.patches.iter().find(|patch| patch.from == commit)
+    }
 }
 
 /// The running build: product.json's `version` and `release` (0 on a build from before releases), and `commit` and
@@ -145,7 +165,35 @@ pub fn parse_feed(feed_url: &str, status: u16, body: &[u8], build: &Build) -> an
     if (&candidate, release, timestamp) <= (&build.version, build.release, build.timestamp) {
         return Ok(None);
     }
-    Ok(Some(Update { version: version.into(), product_version: crate::product::with_release(product_version, release), timestamp, url: url.into(), sha256hash: sha256hash.to_ascii_lowercase() }))
+    let patches = parse_patches(feed_url, &feed)?;
+    Ok(Some(Update { version: version.into(), product_version: crate::product::with_release(product_version, release), timestamp, url: url.into(), sha256hash: sha256hash.to_ascii_lowercase(), patches }))
+}
+
+/// The feed's `patches`: delta patches from an earlier build to this one, each `{ "from": <commit>, "fromVersion": ...,
+/// "url": ..., "sha256hash": ..., "size": ... }`. An entry without a `from` commit, a url or a 64-hex SHA-256 is
+/// ignored, so the full download stays the fallback; a `patches` that is not an array is an error.
+fn parse_patches(feed_url: &str, feed: &Value) -> anyhow::Result<Vec<Patch>> {
+    let Some(value) = feed.get("patches") else { return Ok(Vec::new()) };
+    let Some(entries) = value.as_array() else { bail!("The update feed's patches is not an array") };
+    let mut patches = Vec::new();
+    for entry in entries {
+        let (Some(from), Some(url), Some(hash)) = (entry["from"].as_str().filter(|from| !from.is_empty()), entry["url"].as_str().filter(|url| !url.is_empty()), entry["sha256hash"].as_str().filter(|hash| hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))) else {
+            continue;
+        };
+        let Ok(url) = url::Url::parse(feed_url).and_then(|base| base.join(url)) else { continue };
+        let loopback = matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
+        if url.scheme() != "https" && !(url.scheme() == "http" && loopback) {
+            continue;
+        }
+        patches.push(Patch {
+            from: from.to_owned(),
+            from_version: entry["fromVersion"].as_str().map(str::to_owned),
+            url: url.into(),
+            sha256hash: hash.to_ascii_lowercase(),
+            size: entry["size"].as_u64(),
+        });
+    }
+    Ok(patches)
 }
 
 /// GETs the feed through curl (redirects followed, as a GitHub `releases/latest/download` URL needs): status and body.
@@ -175,6 +223,8 @@ struct Config {
     platform: String,
     /// The update is downloaded and installed by the app (macOS, the Windows user setup), not opened in the browser.
     in_place: bool,
+    /// The app's user data folder (`~/.hive`): the updater's failure marker lives under `update/` there.
+    state_dir: PathBuf,
 }
 
 impl Config {
@@ -183,14 +233,42 @@ impl Config {
         let update_url = crate::product::get("updateUrl").as_str().filter(|url| !url.is_empty()).ok_or(DisablementReason::MissingConfiguration)?;
         let build = Build::current().ok_or(DisablementReason::MissingConfiguration)?;
         let platform = exthost::stores::CURRENT_TARGET_PLATFORM;
+        let state_dir = crate::home_dir().unwrap_or_default().join(crate::product::get("dataFolderName").as_str().unwrap_or(".hive"));
         // win32UpdateType.ts: the setup build's product.json names its `target`, the archive's none.
         if cfg!(windows) && crate::product::get("target").as_str() == Some("user") {
             let quality = crate::product::quality().unwrap_or_default();
             // updateService.win32.ts `cachePath`.
             let staging = std::env::temp_dir().join(format!("{}-{quality}-user-{platform}", crate::product::get("applicationName").as_str().unwrap_or_default()));
-            return Ok(Config { update_url: update_url.to_owned(), build, bundle, staging, platform: format!("{platform}-user"), in_place: true });
+            return Ok(Config { update_url: update_url.to_owned(), build, bundle, staging, platform: format!("{platform}-user"), in_place: true, state_dir });
         }
-        Ok(Config { update_url: update_url.to_owned(), build, bundle, staging: install::shipit_dir().join("update"), platform: platform.to_owned(), in_place: cfg!(target_os = "macos") })
+        Ok(Config { update_url: update_url.to_owned(), build, bundle, staging: install::shipit_dir().join("update"), platform: platform.to_owned(), in_place: cfg!(target_os = "macos"), state_dir })
+    }
+}
+
+/// Where the updater watchdog records a patch it could not install.
+pub fn patch_failed_marker(state_dir: &std::path::Path) -> PathBuf {
+    state_dir.join("update/patch-failed.json")
+}
+
+/// The delta patch to download instead of the full update, when the feed offers one from the running build, the
+/// install ships the watchdog (`resources/app/updater/hive-updater.exe`) and the marker does not name this build's
+/// patch as one that already failed (that falls back to the full installer instead of failing again).
+fn patch_for<'a>(update: &'a Update, config: &Config) -> Option<&'a Patch> {
+    if !config.in_place || install::patch_helper(&config.bundle).is_none() {
+        return None;
+    }
+    let patch = update.patch_from(&config.build.commit)?;
+    let marker = patch_failed_marker(&config.state_dir);
+    match std::fs::read_to_string(&marker).ok().and_then(|text| serde_json::from_str::<Value>(&text).ok()) {
+        Some(failed) if failed["to"].as_str() == Some(update.version.as_str()) => {
+            eprintln!("[update] the delta patch to {} failed before; downloading the full update", update.product_version);
+            None
+        }
+        Some(_) => {
+            let _ = std::fs::remove_file(&marker);
+            Some(patch)
+        }
+        None => Some(patch),
     }
 }
 
@@ -490,11 +568,12 @@ impl UpdateService {
     }
 
     /// Squirrel installs a downloaded update when the app quits; Restart to Update also relaunches it. On Windows only
-    /// Restart to Update runs the setup.
+    /// Restart to Update runs the watchdog (a delta patch) or the setup.
     fn install_on_quit(&mut self) {
-        let (State::Ready { app, .. } | State::Restarting { app, .. }, Ok(config)) = (&self.state, &self.config) else { return };
+        let (State::Ready { update, app } | State::Restarting { update, app }, Ok(config)) = (&self.state, &self.config) else { return };
         let relaunch = matches!(self.state, State::Restarting { .. });
-        if let Err(error) = install::spawn_helper(app, &config.bundle, relaunch) {
+        let patch_hash = update.patch_from(&config.build.commit).map(|patch| patch.sha256hash.as_str());
+        if let Err(error) = install::spawn_helper(app, &config.bundle, relaunch, patch_hash, &config.state_dir) {
             eprintln!("[update] could not start the update helper: {error:#}");
         }
     }
@@ -512,23 +591,80 @@ fn find_update(config: &Config, channel: &str) -> anyhow::Result<Option<Update>>
     parse_feed(&url, status, &body, &config.build)
 }
 
-/// Downloads the zip into `<ShipIt>/update` with curl, reporting its progress, then verifies it
+/// Downloads the update into `<ShipIt>/update` with curl, reporting its progress, then verifies it
 /// (`install::verify_download`); answers the verified bundle. On Windows the setup, checked against the feed's hash.
+/// A delta patch is tried first when the feed offers one for the running build; when it cannot be used, the full
+/// download follows.
 async fn download_and_verify(this: &WeakEntity<UpdateService>, update: &Update, config: &Config, cx: &mut AsyncApp) -> anyhow::Result<PathBuf> {
     let staging = config.staging.clone();
     let _ = std::fs::remove_dir_all(&staging);
     std::fs::create_dir_all(&staging)?;
+    if let Some(patch) = patch_for(update, config) {
+        match download_patch(this, update, patch, config, cx).await {
+            Ok(file) => return Ok(file),
+            Err(error) => {
+                eprintln!("[update] the delta patch could not be used, downloading the full update: {error:#}");
+                let _ = std::fs::remove_dir_all(&staging);
+                std::fs::create_dir_all(&staging)?;
+            }
+        }
+    }
+    download_full(this, update, config, cx).await
+}
+
+/// Downloads and verifies the full update (the setup on Windows, the zip on macOS).
+async fn download_full(this: &WeakEntity<UpdateService>, update: &Update, config: &Config, cx: &mut AsyncApp) -> anyhow::Result<PathBuf> {
+    let staging = config.staging.clone();
     let name = if cfg!(windows) { format!("{}Setup-{}.exe", crate::product::name_short(), update.version) } else { "update.zip".to_owned() };
-    let (zip, headers) = (staging.join(name), staging.join("headers"));
+    let zip = staging.join(name);
+    curl_download(&update.url, &zip, this, cx).await?;
+    let (sha256hash, bundle) = (update.sha256hash.clone(), config.bundle.clone());
+    if cfg!(windows) {
+        return cx.background_spawn(async move { install::check_sha256(&zip, &sha256hash).map(|()| zip) }).await;
+    }
+    cx.background_spawn(async move { install::verify_download(&zip, &sha256hash, &staging, &bundle) }).await
+}
+
+/// Downloads the delta patch and checks its hash and that its manifest goes from the running build to the feed's
+/// build; answers the patch file. The watchdog checks all of it again when it applies the patch.
+async fn download_patch(this: &WeakEntity<UpdateService>, update: &Update, patch: &Patch, config: &Config, cx: &mut AsyncApp) -> anyhow::Result<PathBuf> {
+    eprintln!("[update] downloading the delta patch {} for {} ({} bytes)", patch.url, update.product_version, patch.size.unwrap_or(0));
+    let file = config.staging.join("update.hivepatch");
+    curl_download(&patch.url, &file, this, cx).await?;
+    let (file, update, config, patch) = (file.clone(), update.clone(), config.clone(), patch.clone());
+    cx.background_spawn(async move {
+        install::check_sha256(&file, &patch.sha256hash).context("The delta patch's SHA-256 is not the feed's")?;
+        let opened = updater::Patch::open(&file).context("The delta patch is not valid")?;
+        verify_patch(&opened.manifest, &update, &config)?;
+        Ok(file)
+    })
+    .await
+}
+
+/// The patch manifest must go from the running build (commit and display version) to the feed's build.
+fn verify_patch(manifest: &updater::Manifest, update: &Update, config: &Config) -> anyhow::Result<()> {
+    let current = crate::product::with_release(&config.build.version.to_string(), config.build.release);
+    if manifest.from.commit != config.build.commit || manifest.from.version != current {
+        bail!("it patches {} ({}), not this {} ({})", manifest.from.version, manifest.from.commit, current, config.build.commit);
+    }
+    if manifest.to.commit != update.version || manifest.to.version != update.product_version {
+        bail!("it makes {} ({}), not the feed's {} ({})", manifest.to.version, manifest.to.commit, update.product_version, update.version);
+    }
+    Ok(())
+}
+
+/// Downloads `url` into `dest` with curl, reporting the progress into the service's Downloading state.
+async fn curl_download(url: &str, dest: &std::path::Path, this: &WeakEntity<UpdateService>, cx: &mut AsyncApp) -> anyhow::Result<()> {
+    let headers = dest.with_extension("headers");
     let mut command = Command::new(CURL);
-    command.args(["-fsSL", "--max-time", "3600", "-D"]).arg(&headers).arg("-o").arg(&zip).arg(&update.url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+    command.args(["-fsSL", "--max-time", "3600", "-D"]).arg(&headers).arg("-o").arg(dest).arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
     let (mut curl, _job) = exthost::BackgroundJob::spawn_leaf(&mut command)?;
     let status = loop {
         cx.background_executor().timer(PROGRESS_INTERVAL).await;
         if let Some(status) = curl.try_wait()? {
             break status;
         }
-        let downloaded = std::fs::metadata(&zip).map_or(0, |metadata| metadata.len());
+        let downloaded = std::fs::metadata(dest).map_or(0, |metadata| metadata.len());
         let total = content_length(&std::fs::read_to_string(&headers).unwrap_or_default());
         if !this.update(cx, |this, cx| this.set_progress(downloaded, total, cx))? {
             let _ = curl.kill();
@@ -540,11 +676,7 @@ async fn download_and_verify(this: &WeakEntity<UpdateService>, update: &Update, 
         curl.stderr.take().context("curl's stderr")?.read_to_string(&mut stderr)?;
         bail!("Could not download the update: {}", stderr.trim());
     }
-    let (sha256hash, bundle) = (update.sha256hash.clone(), config.bundle.clone());
-    if cfg!(windows) {
-        return cx.background_spawn(async move { install::check_sha256(&zip, &sha256hash).map(|()| zip) }).await;
-    }
-    cx.background_spawn(async move { install::verify_download(&zip, &sha256hash, &staging, &bundle) }).await
+    Ok(())
 }
 
 /// The last `Content-Length` of curl's header dump (each redirect adds a response).

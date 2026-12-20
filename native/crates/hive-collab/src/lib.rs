@@ -687,14 +687,20 @@ impl CollabHost {
                     let mut p_rx = pbcast.subscribe();
                     let p_peer_id = peer_id.clone();
                     let p_writer_task = tokio::spawn(async move {
-                        while let Ok((origin, update)) = p_rx.recv().await {
-                            if origin == p_peer_id {
-                                continue;
-                            }
-                            if let Ok(frame) = encode_frame(FrameKind::Presence, &update) {
-                                if p_send_conn.send_datagram(frame.into()).is_err() {
-                                    break;
+                        loop {
+                            match p_rx.recv().await {
+                                Ok((origin, update)) => {
+                                    if origin == p_peer_id {
+                                        continue;
+                                    }
+                                    if let Ok(frame) = encode_frame(FrameKind::Presence, &update)
+                                        && p_send_conn.send_datagram(frame.into()).is_err()
+                                    {
+                                        break;
+                                    }
                                 }
+                                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                                Err(broadcast::error::RecvError::Closed) => break,
                             }
                         }
                     });

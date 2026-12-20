@@ -5,15 +5,18 @@
 //! - Obsidian card with `1px` border, rounded corners, and top amber accent strip.
 //! - Header showing the amber drone badge (`Drone #14 · <role> · <relative_time>`),
 //!   file path pill, +/- line counters, and close button.
-//! - Recessed monospace diff block with subtle green/red line highlighting.
+//! - Recessed monospace diff block with syntax-colored text and subtle green/red line highlighting.
 //! - Compact action bar: `Accept Diff (Enter)`, `Reject`, `Review Code`, `Diff View`.
 
+use std::ops::Range;
+
 use gpui::{
-    App, Div, FontWeight, InteractiveElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px, rgb,
+    App, Div, FontWeight, HighlightStyle, InteractiveElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, StyledText, Window, div, px, rgb,
 };
 
 use crate::hive_ai::{DiffLineKind, InlineDroneDiff};
+use crate::hive_diff_syntax::{syntax_color, tokenize_diff_line};
 
 use crate::hive_theme::{
     AMBER, AMBER_BRIGHT, AMBER_INK, BG_AMBER_TINT, BG_CARD, BG_HOVER, BG_INPUT, BORDER, GREEN,
@@ -42,6 +45,39 @@ fn diff_counts(diff: &InlineDroneDiff) -> (usize, usize) {
         }
     }
     (added, removed)
+}
+
+/// Builds syntax highlights for a diff line's content, excluding its display prefix.
+fn diff_line_highlights(
+    prefix: &str,
+    text: &str,
+    file_path: &str,
+    muted: bool,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    let diff_line = format!("{prefix}{text}");
+    let tokens = tokenize_diff_line(&diff_line, file_path);
+    let tokenized: String = tokens.iter().map(|token| token.text.as_str()).collect();
+    // Some tokenizers retain the leading diff marker; the UI renders it separately.
+    let prefix_bytes = if tokenized == diff_line { prefix.len() } else { 0 };
+    let mut highlights = Vec::with_capacity(tokens.len());
+    let mut offset = 0;
+
+    for token in tokens {
+        let start = offset;
+        offset += token.text.len();
+        if offset <= prefix_bytes {
+            continue;
+        }
+        let mut style = HighlightStyle::default();
+        style.color = Some(rgb(syntax_color(token.kind)).into());
+        if muted {
+            // Fade the whole run toward the row background without losing its syntax hue.
+            style.fade_out = Some(0.45);
+        }
+        highlights.push((start.saturating_sub(prefix_bytes)..offset - prefix_bytes, style));
+    }
+
+    highlights
 }
 
 /// Renders an obsidian + amber inline drone diff overlay card.
@@ -210,7 +246,16 @@ pub fn render_inline_drone_diff(
                             .min_w_0()
                             .text_color(rgb(text_color))
                             .overflow_x_hidden()
-                            .child(SharedString::from(text.clone())),
+                            .child(
+                                StyledText::new(SharedString::from(text.clone())).with_highlights(
+                                    diff_line_highlights(
+                                        prefix,
+                                        text,
+                                        &diff.file_path,
+                                        matches!(kind, DiffLineKind::Context),
+                                    ),
+                                ),
+                            ),
                     ),
             );
         }
@@ -346,6 +391,33 @@ pub fn render_inline_drone_diff(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn syntax_highlights_cover_content_and_mute_only_context_lines() {
+        let text = "let answer = 42;";
+        let added = diff_line_highlights("+", text, "src/main.rs", false);
+        assert!(!added.is_empty());
+        assert!(added.iter().all(|(range, style)| {
+            range.start < range.end
+                && range.end <= text.len()
+                && style.color.is_some()
+                && style.fade_out.is_none()
+        }));
+
+        let context = diff_line_highlights(" ", text, "src/main.rs", true);
+        assert!(!context.is_empty());
+        assert!(context.iter().all(|(range, style)| {
+            range.start < range.end
+                && range.end <= text.len()
+                && style.color.is_some()
+                && style.fade_out == Some(0.45)
+        }));
+    }
+
+    #[test]
+    fn syntax_highlights_ignore_an_empty_diff_line() {
+        assert!(diff_line_highlights("+", "", "src/main.rs", false).is_empty());
+    }
 
     #[test]
     fn diff_counts_tracks_added_and_removed_lines() {

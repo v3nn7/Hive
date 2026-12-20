@@ -18,7 +18,7 @@ One app process owns every window. `app/src/main.rs::main` is the entry point of
 
 - The CLI. `bin/<applicationName>` starts the binary with `ELECTRON_RUN_AS_NODE=1`, and `app/src/cli.rs::main` handles the command line as upstream's `cli.ts` does. Extension commands (`--install-extension`) run in that process (`app/src/cli_process.rs`). Other command lines start the app.
 - The second instance. `app/src/launch.rs::send_to_running_instance` sends the arguments to the first instance over the socket named by `app/src/launch.rs::socket_path` and exits. The first instance listens with `app/src/launch.rs::listen` and opens the windows in `app/src/launch.rs::handle_launches`.
-- The update helper. `app/src/update/install.rs::apply_update` waits for the app to quit, replaces the bundle and starts the app again. `app/src/update.rs` finds and downloads the update.
+- The update helper. `app/src/update/install.rs::apply_update` replaces a full bundle, while `updater/src/bin/hive_updater.rs` applies a delta patch after the app quits and starts the app again. `app/src/update.rs` finds and downloads the update.
 
 Each window has its own child processes:
 
@@ -50,8 +50,12 @@ Extensions start more processes (git, language servers). Those are children of t
 | `diff` | The line and character diff. | `src/vs/editor/common/diff` |
 | `ghostty_vt` | The terminal screen: libghostty-vt behind the types the terminal draws from. | none, it takes the place of xterm.js |
 | `pixeldiff` | Screenshot comparison for the port's tools. | none |
+| `hive-ai` | Hive's AI providers, streaming chat, tool loop, image generation and CLI bridge. | none, Hive-specific |
+| `hive-collab` | Zero-cloud LAN collaboration over QUIC, discovery, presence and file synchronization. | none, Hive-specific |
+| `hive-ui` | GPUI views and state for Hive AI, Swarm, Settings and LAN collaboration. | none, Hive-specific |
+| `updater` | The delta-patch format, creator and watchdog that replaces a Windows install. | none, Hive-specific |
 
-**Invariant:** only `app` depends on GPUI. The other crates are plain data and I/O, so their tests need no window and run in milliseconds.
+**Invariant:** only `app` and `hive-ui` depend on GPUI. The other crates are plain data and I/O, so their tests need no window and run in milliseconds.
 
 **Invariant:** `config`, `diff`, `files`, `ghostty_vt`, `pixeldiff`, `search`, `storage`, `textmate` and `treesitter` contain no `unsafe` code. `#![forbid(unsafe_code)]` at each crate root enforces it. See [docs/memory-safety.md](docs/memory-safety.md).
 

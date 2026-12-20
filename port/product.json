@@ -10,7 +10,7 @@
 	"updateUrl": "https://github.com/v3nn7/hive/releases",
 	"downloadUrl": "https://github.com/v3nn7/hive/releases/latest",
 	"releaseNotesUrl": "https://github.com/v3nn7/hive/releases",
-	"release": 4,
+	"release": 9,
 	"extensionEnabledApiProposals": {
 		"mrleemurray.theme-2026": [
 			"css"

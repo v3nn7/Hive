@@ -5,8 +5,8 @@
 //! - Top 3-way tab bar (`Single` | `Swarm (active/60)` | `Memory Graph`) with solid amber active pill.
 //! - Compact model row with OpenRouter connection dot, inline model ID editor, and settings gear.
 //! - Scrollable Single chat view using [`crate::hive_ai_markdown`].
-//! - Swarm view with compact `Swarm Dispatch` card, `Running · Done · Failed` counters, 60-dot grid,
-//!   and scrollable activity/chat stream.
+//! - Swarm view with Overview / Board / Members / Graph sub-tabs, live drone status,
+//!   grouped work, and a native drone-hive graph.
 //! - Embedded native GPUI Memory Graph tab via [`crate::hive_memory_graph::render_memory_graph_panel`].
 //! - Bottom composer with multiline input, `+ Active File`, `+ Memory Context`, `Stop`/`Stop Swarm`,
 //!   and solid amber `Send`/`Dispatch Swarm`.
@@ -14,22 +14,29 @@
 
 use gpui::{
     AnyElement, App, Div, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
-    SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div, px, rgb,
+    SharedString, Styled, StyledText, Stateful, StatefulInteractiveElement, Window, div, px,
+    rgb,
 };
 use hive_ai::ChatRole;
+use crate::hive_text_selection::{HiveChatSelection, selectable_text, selectable_styled};
 
 use crate::hive_ai::{
-    ActiveFileContext, ActivityKind, DroneStatus, HiveAiState, HiveAiTab, MAX_SWARM_DRONES,
+    ActiveFileContext, HiveAiState, HiveAiTab, MAX_SWARM_DRONES, SwarmSection,
 };
 use crate::hive_loop::{LoopGoalMode, LoopStopCondition};
 
-use crate::hive_ai_markdown::render_markdown;
+use crate::hive_ai_markdown::render_markdown_selectable;
 use crate::hive_ai_settings_view::{
     HiveAiSettingsEvent, HiveAiSettingsState, render_hive_ai_settings,
 };
 use crate::hive_memory_graph::{MemoryGraphEvent, MemoryGraphState, render_memory_graph_panel};
+use crate::hive_swarm_graph::{SwarmGraphEvent, SwarmGraphState, render_swarm_graph};
+use crate::hive_swarm_tabs::render_swarm_tabs;
+use crate::hive_swarm_view::{
+    render_swarm_board, render_swarm_members, render_swarm_overview,
+};
 use crate::hive_theme::{
-    AMBER, AMBER_BRIGHT, AMBER_INK, BG_AMBER_TINT, BG_CARD, BG_EDITOR, BG_HOVER, BG_INPUT,
+    AMBER, AMBER_BRIGHT, AMBER_INK, BG_AMBER_TINT, BG_CARD, BG_HOVER, BG_INPUT,
     BG_SIDEBAR, BORDER, GREEN, RED, TEXT_DIM, TEXT_MUTED, TEXT_PRIMARY,
 };
 
@@ -37,6 +44,8 @@ use crate::hive_theme::{
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HiveAiPanelEvent {
     SelectTab(HiveAiTab),
+    SelectSwarmSection(SwarmSection),
+    SwarmGraph(SwarmGraphEvent),
     ToggleSettings,
     StartModelEdit,
     ModelKeyDown {
@@ -79,10 +88,12 @@ pub enum HiveAiPanelEvent {
 pub struct HiveAiPanelState {
     pub settings: HiveAiSettingsState,
     pub memory_graph: MemoryGraphState,
+    pub swarm_graph: SwarmGraphState,
     pub model_editing: bool,
     pub model_draft: String,
     pub composer_focused: bool,
     pub composer_focus_handle: Option<gpui::FocusHandle>,
+    pub selection: HiveChatSelection,
 }
 
 impl HiveAiPanelState {
@@ -92,10 +103,12 @@ impl HiveAiPanelState {
         Self {
             settings: HiveAiSettingsState::from_config(&state.config),
             memory_graph,
+            swarm_graph: SwarmGraphState::default(),
             model_editing: false,
             model_draft: state.config.model.clone(),
             composer_focused: false,
             composer_focus_handle: None,
+            selection: HiveChatSelection::default(),
         }
     }
 
@@ -124,9 +137,23 @@ impl HiveAiPanelState {
         match event {
             HiveAiPanelEvent::SelectTab(tab) => {
                 if state.active_tab != tab {
+                    self.composer_focused = false;
+                    self.model_editing = false;
                     state.set_tab(tab);
                     if tab == HiveAiTab::MemoryGraph {
                         self.memory_graph.sync_nodes(&state.memory_nodes);
+                    }
+                    return true;
+                }
+                false
+            }
+            HiveAiPanelEvent::SelectSwarmSection(section) => {
+                self.composer_focused = false;
+                self.model_editing = false;
+                if state.swarm_section != section {
+                    state.set_swarm_section(section);
+                    if section == SwarmSection::Graph {
+                        self.swarm_graph.sync_drones(&state.drones);
                     }
                     return true;
                 }
@@ -351,6 +378,32 @@ impl HiveAiPanelState {
                 state.spawn_drone_task(role, task);
                 true
             }
+            HiveAiPanelEvent::SwarmGraph(event) => match event {
+                SwarmGraphEvent::TogglePlayback => {
+                    self.swarm_graph.toggle_playback();
+                    true
+                }
+                SwarmGraphEvent::ZoomIn => {
+                    self.swarm_graph.adjust_zoom(0.15);
+                    true
+                }
+                SwarmGraphEvent::ZoomOut => {
+                    self.swarm_graph.adjust_zoom(-0.15);
+                    true
+                }
+                SwarmGraphEvent::ResetView => {
+                    self.swarm_graph.reset_view();
+                    true
+                }
+                SwarmGraphEvent::SetFilter(filter) => {
+                    self.swarm_graph.set_filter(filter);
+                    true
+                }
+                SwarmGraphEvent::SetPacing(pacing) => {
+                    self.swarm_graph.set_pacing(pacing);
+                    true
+                }
+            },
             HiveAiPanelEvent::MemoryGraph(ev) => match ev {
                 MemoryGraphEvent::ZoomIn => {
                     self.memory_graph.adjust_zoom(0.15);
@@ -404,6 +457,8 @@ pub fn render_hive_ai_panel(
     // Non-blocking drain of active SSE stream / connection test events.
     let _ = state.poll_events();
 
+    ui.selection.begin_messages(&[(state.messages.len() as u64, 0)]);
+
     let header = render_header(state, ui, on_event.clone());
 
     let body: AnyElement = if state.settings_open {
@@ -429,18 +484,21 @@ pub fn render_hive_ai_panel(
                 .w_full()
                 .flex()
                 .flex_col()
-                .child(render_messages(state))
+                .child(render_messages(state, &ui.selection))
                 .child(render_composer(state, ui.composer_focused, ui.composer_focus_handle.clone(), active_file_name, on_event))
                 .into_any_element(),
-            HiveAiTab::Swarm => div()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .flex()
-                .flex_col()
-                .child(render_swarm_view(state))
-                .child(render_composer(state, ui.composer_focused, ui.composer_focus_handle.clone(), active_file_name, on_event))
-                .into_any_element(),
+            HiveAiTab::Swarm => {
+                let selection = ui.selection.clone();
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .child(render_swarm_view(state, ui, &selection, on_event.clone()))
+                    .child(render_composer(state, ui.composer_focused, ui.composer_focus_handle.clone(), active_file_name, on_event))
+                    .into_any_element()
+            }
             HiveAiTab::MemoryGraph => {
                 let on_graph = on_event.clone();
                 let active_drones = state.active_drone_count();
@@ -858,7 +916,7 @@ fn render_header(
     header
 }
 
-fn render_messages(state: &HiveAiState) -> Stateful<Div> {
+fn render_messages(state: &HiveAiState, selection: &HiveChatSelection) -> Stateful<Div> {
     let mut list = div()
         .id("hive-ai-message-list")
         .flex_1()
@@ -870,6 +928,8 @@ fn render_messages(state: &HiveAiState) -> Stateful<Div> {
         .flex()
         .flex_col()
         .gap(px(10.));
+
+    selection.begin();
 
     if state.messages.is_empty() {
         let missing_key = state.config.api_key.trim().is_empty();
@@ -916,13 +976,13 @@ fn render_messages(state: &HiveAiState) -> Stateful<Div> {
     }
 
     for msg in &state.messages {
-        list = list.child(render_chat_message(msg));
+        list = list.child(render_chat_message(msg, selection));
     }
 
     list
 }
 
-fn render_chat_message(msg: &crate::hive_ai::DisplayMessage) -> Div {
+fn render_chat_message(msg: &crate::hive_ai::DisplayMessage, selection: &HiveChatSelection) -> Div {
     match msg.role {
         ChatRole::User => div()
             .w_full()
@@ -947,7 +1007,12 @@ fn render_chat_message(msg: &crate::hive_ai::DisplayMessage) -> Div {
                     .text_size(px(12.5))
                     .line_height(px(18.5))
                     .text_color(rgb(TEXT_PRIMARY))
-                    .child(SharedString::from(msg.content.clone())),
+                    .child(selectable_styled(
+                        selection,
+                        SharedString::from(msg.content.clone()),
+                        StyledText::new(SharedString::from(msg.content.clone())),
+                        "\n\n",
+                    )),
             ),
         ChatRole::Assistant => {
             let mut meta = div()
@@ -988,7 +1053,7 @@ fn render_chat_message(msg: &crate::hive_ai::DisplayMessage) -> Div {
                     .child("Thinking…")
                     .into_any_element()
             } else {
-                render_markdown(&msg.content, &id_prefix)
+                render_markdown_selectable(&msg.content, &id_prefix, selection)
             };
 
             div()
@@ -1011,191 +1076,44 @@ fn render_chat_message(msg: &crate::hive_ai::DisplayMessage) -> Div {
             .py(px(4.))
             .text_size(px(11.))
             .text_color(rgb(TEXT_DIM))
-            .child(SharedString::from(msg.content.clone())),
+            .child(selectable_text(selection, SharedString::from(msg.content.clone()), "\n\n"))
     }
 }
 
-fn render_swarm_view(state: &HiveAiState) -> Stateful<Div> {
-    let (running, done, failed) = state.swarm_counts();
+fn render_swarm_view(
+    state: &HiveAiState,
+    ui: &mut HiveAiPanelState,
+    selection: &HiveChatSelection,
+    on_event: impl Fn(HiveAiPanelEvent, &mut Window, &mut App) + Clone + 'static,
+) -> Stateful<Div> {
+    let on_tabs = on_event.clone();
+    let tabs = render_swarm_tabs(state, move |section, window, cx| {
+        on_tabs(HiveAiPanelEvent::SelectSwarmSection(section), window, cx);
+    });
 
-    let mut dots = div()
-        .w_full()
-        .flex()
-        .flex_row()
-        .flex_wrap()
-        .gap(px(4.))
-        .pt(px(2.));
-
-    for slot in &state.drones {
-        let dot_color = match slot.status {
-            DroneStatus::Idle => BORDER,
-            DroneStatus::Running => AMBER,
-            DroneStatus::Editing => AMBER_BRIGHT,
-            DroneStatus::Done => GREEN,
-            DroneStatus::Failed => RED,
-        };
-        dots = dots.child(
-            div()
-                .w(px(8.))
-                .h(px(8.))
-                .rounded(px(2.))
-                .bg(rgb(dot_color)),
-        );
-    }
-
-    let task_label = if state.swarm_task.trim().is_empty() {
-        "No active swarm task. Enter a prompt below and click Dispatch Swarm.".to_string()
-    } else {
-        state.swarm_task.clone()
+    let content: AnyElement = match state.swarm_section {
+        SwarmSection::Overview => render_swarm_overview(state, selection).into_any_element(),
+        SwarmSection::Board => render_swarm_board(state).into_any_element(),
+        SwarmSection::Members => render_swarm_members(state).into_any_element(),
+        SwarmSection::Graph => {
+            let on_graph = on_event.clone();
+            render_swarm_graph(state, &mut ui.swarm_graph, move |event, window, cx| {
+                on_graph(HiveAiPanelEvent::SwarmGraph(event), window, cx);
+            })
+            .into_any_element()
+        }
     };
 
-    let summary_card = div()
-        .w_full()
-        .p(px(10.))
-        .rounded(px(8.))
-        .bg(rgb(BG_CARD))
-        .border_1()
-        .border_color(rgb(BORDER))
-        .flex()
-        .flex_col()
-        .gap(px(8.))
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(TEXT_PRIMARY))
-                        .child("Swarm Dispatch"),
-                )
-                .child(
-                    div()
-                        .px(px(6.))
-                        .py(px(1.))
-                        .rounded(px(4.))
-                        .bg(rgb(BG_AMBER_TINT))
-                        .border_1()
-                        .border_color(rgb(AMBER))
-                        .text_size(px(10.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(AMBER_BRIGHT))
-                        .child(format!("{}/{MAX_SWARM_DRONES}", state.drones.len())),
-                ),
-        )
-        .child(
-            div()
-                .text_size(px(11.5))
-                .line_height(px(16.))
-                .text_color(if state.swarm_task.trim().is_empty() {
-                    rgb(TEXT_DIM)
-                } else {
-                    rgb(TEXT_MUTED)
-                })
-                .child(task_label),
-        )
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(10.))
-                .text_size(px(10.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(
-                    div()
-                        .text_color(rgb(AMBER_BRIGHT))
-                        .child(format!("● {running} Running")),
-                )
-                .child(
-                    div()
-                        .text_color(rgb(GREEN))
-                        .child(format!("● {done} Done")),
-                )
-                .child(
-                    div()
-                        .text_color(rgb(RED))
-                        .child(format!("● {failed} Failed")),
-                ),
-        )
-        .child(dots);
-
-    let mut list = div()
-        .id("hive-ai-swarm-scroll")
+    div()
+        .id("hive-ai-swarm-view")
         .flex_1()
         .min_h_0()
         .w_full()
-        .overflow_y_scroll()
-        .px(px(10.))
-        .py(px(10.))
         .flex()
         .flex_col()
-        .gap(px(8.))
-        .child(summary_card);
-
-    if !state.swarm_activity.is_empty() {
-        let mut feed = div()
-            .w_full()
-            .p(px(8.))
-            .rounded(px(6.))
-            .bg(rgb(BG_EDITOR))
-            .border_1()
-            .border_color(rgb(BORDER))
-            .flex()
-            .flex_col()
-            .gap(px(4.));
-
-        for line in &state.swarm_activity {
-            let tag_color = match line.kind {
-                ActivityKind::Pass => GREEN,
-                ActivityKind::Ok => AMBER_BRIGHT,
-                ActivityKind::Progress => AMBER,
-                ActivityKind::Fail => RED,
-                ActivityKind::Info => TEXT_MUTED,
-            };
-            let prefix = match line.drone_id {
-                Some(id) => format!("#{id:02} "),
-                None => String::new(),
-            };
-            feed = feed.child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_row()
-                    .items_start()
-                    .gap(px(6.))
-                    .text_size(px(11.))
-                    .line_height(px(16.))
-                    .child(
-                        div()
-                            .flex_none()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(tag_color))
-                            .child(SharedString::from(line.tag.clone())),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_color(rgb(TEXT_PRIMARY))
-                            .child(SharedString::from(format!("{prefix}{}", line.text))),
-                    ),
-            );
-        }
-
-        list = list.child(feed);
-    }
-
-    for msg in &state.messages {
-        list = list.child(render_chat_message(msg));
-    }
-
-    list
+        .overflow_hidden()
+        .child(tabs)
+        .child(content)
 }
 
 fn render_composer(
@@ -1708,6 +1626,34 @@ mod tests {
         assert!(!state.settings_open);
         assert!(ui.apply_event(HiveAiPanelEvent::ToggleSettings, &mut state, None, None));
         assert!(state.settings_open);
+    }
+
+    #[test]
+    fn switches_swarm_sections() {
+        let mut state = HiveAiState::new();
+        let mut ui = HiveAiPanelState::new(&state);
+        state.set_tab(HiveAiTab::Swarm);
+
+        assert!(ui.apply_event(
+            HiveAiPanelEvent::SelectSwarmSection(SwarmSection::Board),
+            &mut state,
+            None,
+            None
+        ));
+        assert_eq!(state.swarm_section, SwarmSection::Board);
+        assert!(!ui.apply_event(
+            HiveAiPanelEvent::SelectSwarmSection(SwarmSection::Board),
+            &mut state,
+            None,
+            None
+        ));
+        assert!(ui.apply_event(
+            HiveAiPanelEvent::SelectSwarmSection(SwarmSection::Graph),
+            &mut state,
+            None,
+            None
+        ));
+        assert_eq!(state.swarm_section, SwarmSection::Graph);
     }
 
     #[test]

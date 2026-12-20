@@ -3,7 +3,7 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
-import { copyHoisted, rebuildNativeModule, writeDistEntry } from './app-files.ts';
+import { copyHoisted, rebuildNativeModule, writeDistEntry, writeFeedEntries } from './app-files.ts';
 
 // A pnpm store: each package in .pnpm/<name>@<version>/node_modules/<name>, its dependencies linked beside it.
 function pnpmPackage(store: string, name: string, version: string, dependencies: Record<string, string>) {
@@ -88,6 +88,24 @@ test('rebuildNativeModule reports a prebuilt addon without binding.gyp instead o
 test('rebuildNativeModule identifies an addon outside the copied pnpm entries', async () => {
 	const file = join('app', 'extensions', 'example', 'addon.node');
 	await expect(rebuildNativeModule(file, 'app', new Map(), [])).rejects.toThrow('addon.node: not in a copied pnpm entry');
+});
+
+test('writeFeedEntries writes delta patches only when the build has them', async () => {
+	const tmp = mkdtempSync(join(tmpdir(), 'feed-patches-'));
+	try {
+		const archive = join(tmp, 'Hive-1.152.0.2-win32-x64.zip');
+		writeFileSync(archive, 'archive');
+		const product = { version: '1.152.0', release: 2, commit: 'b'.repeat(40), date: '2026-12-20T00:00:00.000Z', quality: 'stable', updateUrl: 'https://example.com/releases' };
+		await writeFeedEntries(archive, product, 'win32', 'x64');
+		const plain = JSON.parse(readFileSync(join(tmp, 'win32-x64.json'), 'utf8'));
+		expect(plain.patches).toBeUndefined();
+		const patch = { from: 'a'.repeat(40), fromVersion: '1.152.0.1', url: 'https://example.com/download/v1.152.0.2/Hive-1.152.0.2-win32-x64.hivepatch', sha256hash: 'c'.repeat(64), size: 1234 };
+		await writeFeedEntries(archive, product, 'win32', 'x64', [patch]);
+		expect(JSON.parse(readFileSync(join(tmp, 'win32-x64.json'), 'utf8')).patches).toEqual([patch]);
+		expect(JSON.parse(readFileSync(join(tmp, 'win32-x64-prerelease.json'), 'utf8')).patches).toEqual([patch]);
+	} finally {
+		rmSync(tmp, { recursive: true, force: true });
+	}
 });
 
 test('writeDistEntry gives typescript-language-features the dist/extension.js vue.volar resolves, loading out (hive#422)', () => {

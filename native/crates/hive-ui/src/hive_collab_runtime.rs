@@ -86,6 +86,21 @@ impl LanCollabRuntime {
         self.peers.len()
     }
 
+    /// Returns the label of the workspace we joined, when connected as a client.
+    pub fn connected_label(&self) -> Option<&str> {
+        self.connected_label.as_deref()
+    }
+
+    /// Returns every remote peer's presence snapshot for whole-IDE cursor visibility.
+    pub fn all_remote_presences(&self) -> Vec<(PresenceUpdate, bool)> {
+        let now = Instant::now();
+        self.presence
+            .all_peers()
+            .into_iter()
+            .map(|entry| (entry.update.clone(), entry.is_dimmed(now)))
+            .collect()
+    }
+
     /// Starts a real QUIC TLS 1.3 LAN host bound to `0.0.0.0:0` and advertises via mDNS.
     pub fn start_host(
         &mut self,
@@ -224,6 +239,7 @@ impl LanCollabRuntime {
         let is_typing = self
             .last_typing_at
             .is_some_and(|t| now.saturating_duration_since(t) <= TYPING_INDICATOR_DURATION);
+        let file_path = hive_collab::presence::normalize_rel_path(&file_path);
         let update = PresenceUpdate {
             peer_id: self.local_peer_id.clone(),
             display_name: self.local_display_name.clone(),

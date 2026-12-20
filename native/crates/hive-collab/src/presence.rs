@@ -13,17 +13,30 @@ pub const PRESENCE_MIN_INTERVAL: Duration = Duration::from_millis(30);
 /// Duration of inactivity after which a remote peer's floating name pill auto-dims.
 pub const INACTIVITY_DIM_AFTER: Duration = Duration::from_secs(5);
 
+/// Normalizes a workspace-relative path so presence lookups match across Windows and
+/// POSIX peers (`\` vs `/`, leading `./`).
+pub fn normalize_rel_path(path: &str) -> String {
+    let mut normalized = path.replace('\\', "/");
+    while let Some(rest) = normalized.strip_prefix("./") {
+        normalized = rest.to_string();
+    }
+    normalized.trim_start_matches('/').to_string()
+}
+
 /// Tracked remote peer presence entry.
 #[derive(Clone, Debug)]
 pub struct RemotePresence {
     pub update: PresenceUpdate,
     pub last_seen: Instant,
+    /// Last time the peer's cursor, selection, file or typing state actually changed.
+    /// Heartbeat datagrams refresh `last_seen` without resetting this, so idle peers dim.
+    pub last_moved: Instant,
 }
 
 impl RemotePresence {
     /// Returns `true` when the remote peer has been idle long enough to dim its name pill.
     pub fn is_dimmed(&self, now: Instant) -> bool {
-        now.saturating_duration_since(self.last_seen) >= INACTIVITY_DIM_AFTER
+        now.saturating_duration_since(self.last_moved) >= INACTIVITY_DIM_AFTER
     }
 }
 
@@ -77,12 +90,31 @@ impl PresenceTracker {
     }
 
     /// Records an incoming presence datagram from a remote peer.
-    pub fn apply_remote(&mut self, update: PresenceUpdate, now: Instant) {
+    pub fn apply_remote(&mut self, mut update: PresenceUpdate, now: Instant) {
+        update.file_path = normalize_rel_path(&update.file_path);
+        let moved = match self.remotes.get(&update.peer_id) {
+            Some(previous) => {
+                let p = &previous.update;
+                p.file_path != update.file_path
+                    || p.cursor_line != update.cursor_line
+                    || p.cursor_col != update.cursor_col
+                    || p.selections != update.selections
+                    || p.is_typing != update.is_typing
+                    || p.display_name != update.display_name
+                    || p.color_rgb != update.color_rgb
+            }
+            None => true,
+        };
+        let last_moved = match self.remotes.get(&update.peer_id) {
+            Some(previous) if !moved => previous.last_moved,
+            _ => now,
+        };
         self.remotes.insert(
             update.peer_id.clone(),
             RemotePresence {
                 update,
                 last_seen: now,
+                last_moved,
             },
         );
     }
@@ -102,10 +134,24 @@ impl PresenceTracker {
 
     /// Returns all remote peers currently viewing `file_path`.
     pub fn peers_in_file(&self, file_path: &str) -> Vec<&RemotePresence> {
+        let target = normalize_rel_path(file_path);
         self.remotes
             .values()
-            .filter(|r| r.update.file_path == file_path)
+            .filter(|r| r.update.file_path == target)
             .collect()
+    }
+
+    /// Returns every known remote peer, sorted by display name for stable UI ordering.
+    pub fn all_peers(&self) -> Vec<&RemotePresence> {
+        let mut peers: Vec<&RemotePresence> = self.remotes.values().collect();
+        peers.sort_by(|a, b| {
+            a.update
+                .display_name
+                .to_ascii_lowercase()
+                .cmp(&b.update.display_name.to_ascii_lowercase())
+                .then_with(|| a.update.peer_id.cmp(&b.update.peer_id))
+        });
+        peers
     }
 
     /// Toggles Follow Mode for `peer_id`.
@@ -186,5 +232,38 @@ mod tests {
             tracker.typing_peer_in_range("src/lib.rs", 10, 20, now + Duration::from_secs(6)),
             None
         );
+    }
+
+    #[test]
+    fn normalizes_paths_and_lists_peers_for_whole_ide_visibility() {
+        let mut tracker = PresenceTracker::new();
+        let now = Instant::now();
+        tracker.apply_remote(sample(r"src\lib.rs", 3, false), now);
+        tracker.apply_remote(
+            PresenceUpdate {
+                peer_id: "p2".to_string(),
+                display_name: "Alex".to_string(),
+                ..sample("docs/readme.md", 9, false)
+            },
+            now,
+        );
+        assert_eq!(tracker.peers_in_file("./src/lib.rs").len(), 1);
+        assert_eq!(tracker.all_peers().len(), 2);
+        assert_eq!(tracker.all_peers()[0].update.display_name, "Alex");
+    }
+
+    #[test]
+    fn idle_peer_dims_even_while_heartbeats_refresh_last_seen() {
+        let mut tracker = PresenceTracker::new();
+        let t0 = Instant::now();
+        tracker.apply_remote(sample("src/lib.rs", 3, false), t0);
+        let later = t0 + Duration::from_secs(6);
+        // Same cursor/file: a heartbeat, not movement.
+        tracker.apply_remote(sample("src/lib.rs", 3, false), later);
+        let entry = tracker.get("p1").unwrap();
+        assert!(entry.is_dimmed(later + Duration::from_millis(1)));
+        // Movement brings it back.
+        tracker.apply_remote(sample("src/lib.rs", 4, false), later + Duration::from_secs(1));
+        assert!(!tracker.get("p1").unwrap().is_dimmed(later + Duration::from_secs(1)));
     }
 }

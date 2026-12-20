@@ -335,6 +335,35 @@ impl HiveSettingsModalState {
         self.lan_runtime.lock().ok().map_or(0, |rt| rt.peer_count())
     }
 
+    /// Returns all remote peers' live presence snapshots (cursor line/column, active file, dimmed flag).
+    pub fn all_remote_presences(&self) -> Vec<(hive_collab::PresenceUpdate, bool)> {
+        self.lan_runtime
+            .lock()
+            .ok()
+            .map(|rt| rt.all_remote_presences())
+            .unwrap_or_default()
+    }
+
+    /// Returns the connected workspace label when this window is a LAN client.
+    pub fn lan_connected_label(&self) -> Option<String> {
+        self.lan_runtime
+            .lock()
+            .ok()
+            .and_then(|rt| rt.connected_label().map(str::to_owned))
+    }
+
+    /// Returns `(hosting, connected_label, peer_count)` for status-bar display.
+    pub fn lan_status_summary(&self) -> (bool, Option<String>, usize) {
+        let Ok(rt) = self.lan_runtime.lock() else {
+            return (false, None, 0);
+        };
+        (
+            rt.is_hosting(),
+            rt.connected_label().map(str::to_owned),
+            rt.peer_count(),
+        )
+    }
+
     /// Broadcasts the active editor's live buffer text if it changed since the last send.
     pub fn sync_local_live_buffer(&self, relative_path: &str, content: &str) {
         if let Ok(mut rt) = self.lan_runtime.lock() {

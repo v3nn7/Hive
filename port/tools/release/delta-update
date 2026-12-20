@@ -1,0 +1,63 @@
+#!/usr/bin/env bun
+// Creates a Windows delta patch between two packaged app folders with `hive-delta` (native/crates/updater) and adds it
+// to an update feed (port/notes.md "Delta updates"). The patch goes on the same GitHub release as the new build's
+// files, next to its setup and archive.
+//   bun port/tools/release/delta-update --from <old package folder> --to <new package folder> --out <patch file>
+//       [--feed <feed.json>]... [--url <release download URL>] [--level 19]
+// Prints a JSON summary. Each feed entry's `patches` gets the new patch (replacing an older patch from the same build);
+// the feed's existing `url` directory is used for the patch URL unless --url is given.
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { basename, join } from 'node:path';
+
+const args = process.argv.slice(2);
+const values = (name: string) => args.flatMap((arg, index) => (arg === name && index + 1 < args.length ? [args[index + 1]] : []));
+const value = (name: string) => {
+	const found = values(name);
+	if (found.length > 1) {
+		throw new Error(`${name} may be given once`);
+	}
+	return found[0];
+};
+const required = (name: string) => {
+	const found = value(name);
+	if (!found) {
+		throw new Error(`missing ${name}\nusage: delta-update --from <dir> --to <dir> --out <file> [--feed <feed.json>]... [--url <URL>] [--level <n>]`);
+	}
+	return found;
+};
+for (let index = 0; index < args.length; index++) {
+	if (['--from', '--to', '--out', '--feed', '--url', '--level'].includes(args[index])) {
+		index++;
+	} else {
+		throw new Error(`unknown argument ${args[index]}`);
+	}
+}
+
+const from = required('--from');
+const to = required('--to');
+const out = required('--out');
+const level = value('--level') ?? '19';
+const feeds = values('--feed');
+const root = join(import.meta.dir, '../../..');
+const targetDir = process.env.CARGO_TARGET_DIR ?? join(root, 'native/target');
+const delta = process.env.HIVE_DELTA ?? ['release', 'debug'].map(profile => join(targetDir, profile, process.platform === 'win32' ? 'hive-delta.exe' : 'hive-delta')).find(existsSync);
+const run = delta ? Bun.spawn([delta, 'create', '--from', from, '--to', to, '--out', out, '--level', level], { stdout: 'pipe', stderr: 'inherit' }) : Bun.spawn(['cargo', 'run', '--quiet', '--manifest-path', join(root, 'native/Cargo.toml'), '-p', 'updater', '--bin', 'hive-delta', '--', 'create', '--from', from, '--to', to, '--out', out, '--level', level], { stdout: 'pipe', stderr: 'inherit' });
+const stdout = await new Response(run.stdout).text();
+if ((await run.exited) !== 0) {
+	process.exit(1);
+}
+const summary = JSON.parse(stdout.trim().split('\n').at(-1)!);
+const patchName = basename(out);
+const fallbackUrl = value('--url');
+
+for (const feedPath of feeds) {
+	const feed = JSON.parse(readFileSync(feedPath, 'utf8'));
+	const base = fallbackUrl ? fallbackUrl.replace(/\/?$/, '/') : new URL('.', feed.url).href;
+	const patch = { from: summary.from.commit, fromVersion: summary.from.version, url: `${base}${patchName}`, sha256hash: summary.sha256hash, size: summary.size };
+	const patches = (Array.isArray(feed.patches) ? feed.patches : []).filter((existing: { from?: string; url?: string }) => existing.from !== patch.from && existing.url !== patch.url);
+	patches.push(patch);
+	feed.patches = patches;
+	writeFileSync(feedPath, JSON.stringify(feed, null, '\t'));
+	console.log(`delta-update: ${feedPath}: patch from ${patch.fromVersion} (${patch.from}) at ${patch.url}`);
+}
+console.log(JSON.stringify(summary, null, 2));

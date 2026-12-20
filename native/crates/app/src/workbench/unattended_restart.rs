@@ -530,7 +530,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     fn a_locked_screen_keeps_the_machine_awake_until_it_is_unlocked(cx: &mut gpui::TestAppContext) {
         let (workbench, cx) = workbench(cx);
-        let update = crate::update::Update { version: "bbbb".into(), product_version: "1.148.0".into(), timestamp: 2, url: "https://example.com/a.zip".into(), sha256hash: "ab".repeat(32) };
+        let update = crate::update::Update { version: "bbbb".into(), product_version: "1.148.0".into(), timestamp: 2, url: "https://example.com/a.zip".into(), sha256hash: "ab".repeat(32), patches: Vec::new() };
         workbench.update_in(cx, |workbench, window, cx| {
             let dir = std::env::temp_dir().join(format!("hive-unattended-restart-host-{}", std::process::id()));
             let shared_storage = std::sync::Arc::new(std::sync::Mutex::new(storage::Storage::in_memory()));

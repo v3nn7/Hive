@@ -127,6 +127,45 @@ fn a_feed_without_a_sha256_or_with_a_plain_http_zip_is_refused() {
     assert_eq!(local.url, "http://127.0.0.1:8080/Hive-darwin-arm64.zip");
 }
 
+#[test]
+fn a_feed_patch_is_parsed_for_the_running_commit_and_malformed_ones_are_skipped() {
+    let mut feed: Value = serde_json::from_slice(&entry("bbbb", 2_000)).unwrap();
+    feed["patches"] = json!([
+        { "from": "aaaa", "fromVersion": "1.148.0.0", "url": "from-aaaa.hivepatch", "sha256hash": "CD".repeat(32), "size": 1234 },
+        { "from": "zzzz", "url": "https://example.com/other.hivepatch", "sha256hash": "EF".repeat(32) },
+        { "from": "aaaa", "url": "http://example.com/insecure.hivepatch", "sha256hash": "11".repeat(32) },
+        { "from": "aaaa", "url": "missing-hash.hivepatch" },
+    ]);
+    let update = parse_feed(FEED, 200, feed.to_string().as_bytes(), &build()).unwrap().unwrap();
+    assert_eq!(update.patches.len(), 2, "{:?}", update.patches);
+    let patch = update.patch_from("aaaa").unwrap();
+    assert_eq!(patch.url, "https://github.com/v3nn7/hive/releases/latest/download/from-aaaa.hivepatch");
+    assert_eq!(patch.sha256hash, "cd".repeat(32));
+    assert_eq!(patch.size, Some(1234));
+    assert_eq!(patch.from_version.as_deref(), Some("1.148.0.0"));
+    assert_eq!(update.patch_from("zzzz").unwrap().url, "https://example.com/other.hivepatch");
+    assert!(update.patch_from("cccc").is_none());
+    assert!(parse_feed(FEED, 200, &entry("bbbb", 2_000), &build()).unwrap().unwrap().patches.is_empty());
+    feed["patches"] = json!("none");
+    assert!(parse_feed(FEED, 200, feed.to_string().as_bytes(), &build()).is_err());
+}
+
+#[test]
+fn a_patch_manifest_must_go_from_the_running_build_to_the_feed_build() {
+    let config = config("http://127.0.0.1:9/feed.json".into(), std::path::Path::new("/unused"));
+    let update = Update { version: "bbbb".into(), product_version: "1.148.0".into(), timestamp: 2_000, url: "https://example.com/a.zip".into(), sha256hash: "ab".repeat(32), patches: Vec::new() };
+    let manifest = |from: (&str, &str), to: (&str, &str)| updater::Manifest {
+        format: updater::format::FORMAT,
+        from: updater::Build { version: from.1.into(), commit: from.0.into() },
+        to: updater::Build { version: to.1.into(), commit: to.0.into() },
+        entries: Vec::new(),
+    };
+    assert!(verify_patch(&manifest(("aaaa", "1.148.0"), ("bbbb", "1.148.0")), &update, &config).is_ok());
+    assert!(verify_patch(&manifest(("cccc", "1.148.0"), ("bbbb", "1.148.0")), &update, &config).is_err());
+    assert!(verify_patch(&manifest(("aaaa", "1.148.0"), ("bbbb", "1.149.0")), &update, &config).is_err());
+    assert!(verify_patch(&manifest(("aaaa", "1.148.0.1"), ("bbbb", "1.148.0")), &update, &config).is_err());
+}
+
 /// Answers each request with the next reply, on 127.0.0.1: the releases URL and the requested paths.
 fn serve(replies: &'static [&'static str]) -> (String, std::sync::mpsc::Receiver<String>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -154,7 +193,7 @@ fn service_with(config: Result<Config, DisablementReason>, cx: &mut gpui::TestAp
 
 fn config(update_url: String, bundle: &std::path::Path) -> Config {
     let platform = exthost::stores::CURRENT_TARGET_PLATFORM.to_owned();
-    Config { update_url, build: build(), bundle: bundle.to_path_buf(), staging: bundle.with_file_name("staging"), platform, in_place: cfg!(target_os = "macos") }
+    Config { update_url, build: build(), bundle: bundle.to_path_buf(), staging: bundle.with_file_name("staging"), platform, in_place: cfg!(target_os = "macos"), state_dir: bundle.with_file_name("state") }
 }
 
 fn writable_bundle(name: &str) -> PathBuf {
@@ -295,7 +334,7 @@ fn an_update_found_on_a_metered_connection_waits_for_download(cx: &mut gpui::Tes
 fn a_deferred_download_starts_once_the_connection_is_not_metered(cx: &mut gpui::TestAppContext) {
     let bundle = writable_bundle("metered-resume");
     let (service, _) = service_with(Ok(config("http://127.0.0.1:9/feed.json".into(), &bundle)), cx);
-    let update = Update { version: "bbbb".into(), product_version: "1.149.0".into(), timestamp: 2_000, url: "http://127.0.0.1:9/a.zip".into(), sha256hash: "ab".repeat(32) };
+    let update = Update { version: "bbbb".into(), product_version: "1.149.0".into(), timestamp: 2_000, url: "http://127.0.0.1:9/a.zip".into(), sha256hash: "ab".repeat(32), patches: Vec::new() };
     service.update(cx, |service, cx| {
         service.reconfigure("manual", "latest", cx);
         service.set_metered(true, cx);
@@ -367,7 +406,7 @@ fn a_user_setup_install_downloads_the_setup_of_its_feed(cx: &mut gpui::TestAppCo
 fn restart_starts_only_from_ready_and_a_veto_puts_ready_back(cx: &mut gpui::TestAppContext) {
     let bundle = writable_bundle("restart");
     let (service, _) = service_with(Ok(config("http://127.0.0.1:9/feed.json".into(), &bundle)), cx);
-    let update = Update { version: "bbbb".into(), product_version: "1.148.0".into(), timestamp: 2_000, url: "https://example.com/a.zip".into(), sha256hash: "ab".repeat(32) };
+    let update = Update { version: "bbbb".into(), product_version: "1.148.0".into(), timestamp: 2_000, url: "https://example.com/a.zip".into(), sha256hash: "ab".repeat(32), patches: Vec::new() };
     let ready = State::Ready { update: update.clone(), app: bundle.clone() };
     service.update(cx, |service, cx| {
         assert!(!service.begin_restart(cx));

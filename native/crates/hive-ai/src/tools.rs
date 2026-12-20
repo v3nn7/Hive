@@ -188,7 +188,7 @@ pub fn tool_defs(include_orchestrator_tools: bool) -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "memory_write",
-                "description": "Write or update a Markdown note in .hive/memory/<note_name>.md.",
+                "description": "Write or update a Markdown note in .hive/memory/<note_name>.md. Use proactively to persist important durable facts, user preferences, project conventions, decisions, and fixes for future sessions. Never store secrets or credentials.",
                 "parameters": {
                     "type": "object",
                     "properties": {

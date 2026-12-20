@@ -281,15 +281,20 @@ export function displayVersion(product: { version: string; release: number }) {
 	return `${numbers}.${product.release}${quality ? `-${quality}` : ''}`;
 }
 
+export type FeedPatch = { from: string; fromVersion: string; url: string; sha256hash: string; size: number };
+
 // The update archive's feed entries (port/notes.md "Update feed"), written next to `archive`: the archive goes on the
 // release tagged TAG (default v<display version>), the entries on the feeds the GitHub release channels read.
-export async function writeFeedEntries(archive: string, product: { version: string; release: number; commit: string; date: string; quality: string; updateUrl: string }, platform: string, arch: string) {
+// `patches` are the optional delta patches from earlier builds to this one (port/notes.md "Delta updates"):
+// `{ from: <commit>, fromVersion: <display version>, url: <patch URL>, sha256hash, size }`. Omitted when empty so a
+// build without patches produces the same feed as before.
+export async function writeFeedEntries(archive: string, product: { version: string; release: number; commit: string; date: string; quality: string; updateUrl: string }, platform: string, arch: string, patches: FeedPatch[] = []) {
 	const dir = dirname(archive);
 	const prerelease = product.quality !== 'stable';
 	const sha256hash = new Bun.CryptoHasher('sha256').update(await Bun.file(archive).arrayBuffer()).digest('hex');
 	const tag = process.env.TAG ?? `v${displayVersion(product)}`;
 	// productVersion stays semver: builds from before `release` parse it as one and ignore the field.
-	const entry = { version: product.commit, productVersion: product.version, release: product.release, timestamp: Date.parse(product.date), url: `${product.updateUrl}/download/${tag}/${basename(archive)}`, sha256hash, prerelease };
+	const entry = { version: product.commit, productVersion: product.version, release: product.release, timestamp: Date.parse(product.date), url: `${product.updateUrl}/download/${tag}/${basename(archive)}`, sha256hash, prerelease, ...(patches.length ? { patches } : {}) };
 	const latestFeed = `${platform}-${arch}.json`;
 	const preReleaseFeed = `${platform}-${arch}-prerelease.json`;
 	const feeds = prerelease ? [preReleaseFeed] : [latestFeed, preReleaseFeed];

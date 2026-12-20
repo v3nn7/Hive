@@ -40,7 +40,7 @@ jobs:
         with:
           # Windows runs manually; saving its 1.6 GB Rust cache into the shared 10 GB pool evicts ci.yml's caches.
           save-rust-cache: false
-      - run: cargo build --release -p app --locked
+      - run: cargo build --release -p app -p updater --locked
         working-directory: native
       # Every failing test in one run, not only the first failing binary's.
       - id: test
@@ -52,7 +52,7 @@ jobs:
           New-Item -ItemType Directory -Force $tmp | Out-Null
           $env:TMP = $tmp
           $env:TEMP = $tmp
-          cargo test -p app -p config -p diff -p exthost -p files -p search -p storage -p textmate --locked --no-fail-fast
+          cargo test -p app -p config -p diff -p exthost -p files -p search -p storage -p textmate -p updater --locked --no-fail-fast
         working-directory: native
       # The checks below run after a red test run too: one run shows every failure.
       - name: smoke
@@ -63,7 +63,12 @@ jobs:
         run: APP=native/target/release/hive.exe VSCODE_GPUI_EXTENSIONS=$PWD/upstream/extensions FIXTURE=webview-tests port/tools/linux/smoke
       - name: package
         if: ${{ !cancelled() }}
-        run: bun port/tools/windows/package-windows
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            version="${GITHUB_REF_NAME#v}"
+            export VERSION="${version%.*}"
+          fi
+          bun port/tools/windows/package-windows
         env:
           PRERELEASE: ${{ ((github.ref_type == 'tag' && endsWith(github.ref, '-insider')) || (github.ref_type != 'tag' && inputs.prerelease)) && '1' || '' }}
       - name: packaged smoke
