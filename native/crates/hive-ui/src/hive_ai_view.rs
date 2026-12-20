@@ -582,7 +582,7 @@ fn render_header(
             format!("{}|", ui.model_draft)
         }
     } else if state.config.model.trim().is_empty() {
-        "google/gemini-4-helium".to_string()
+        "google/gemini-helium".to_string()
     } else {
         state.config.model.clone()
     };

@@ -401,6 +401,15 @@ pub fn execute_tool_with_policy(
     execute_tool(workspace_root, call)
 }
 
+fn configure_hidden(cmd: &mut Command) -> &mut Command {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    cmd
+}
+
 /// Executes a single [`ToolCall`] inside `workspace_root`.
 pub fn execute_tool(workspace_root: &Path, call: &ToolCall) -> ToolOutcome {
     let args: Value = match serde_json::from_str(&call.arguments) {
@@ -503,6 +512,7 @@ pub fn execute_tool(workspace_root: &Path, call: &ToolCall) -> ToolOutcome {
                 cmd.args(["--glob", glob]);
             }
             cmd.arg(query).current_dir(workspace_root);
+            configure_hidden(&mut cmd);
             match cmd.output() {
                 Ok(out) => {
                     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -545,10 +555,11 @@ pub fn execute_tool(workspace_root: &Path, call: &ToolCall) -> ToolOutcome {
                 None => workspace_root.to_path_buf(),
             };
             let output = if cfg!(target_os = "windows") {
-                Command::new("powershell")
-                    .args(["-NoProfile", "-Command", cmd_str])
-                    .current_dir(cwd)
-                    .output()
+                let mut cmd = Command::new("powershell");
+                cmd.args(["-NoProfile", "-Command", cmd_str])
+                    .current_dir(cwd);
+                configure_hidden(&mut cmd);
+                cmd.output()
             } else {
                 Command::new("sh")
                     .args(["-c", cmd_str])
@@ -621,6 +632,7 @@ pub fn execute_tool(workspace_root: &Path, call: &ToolCall) -> ToolOutcome {
                 cmd.arg("--cached");
             }
             cmd.current_dir(workspace_root);
+            configure_hidden(&mut cmd);
             match cmd.output() {
                 Ok(out) => ToolOutcome::Output(String::from_utf8_lossy(&out.stdout).to_string()),
                 Err(err) => ToolOutcome::Error(format!("git diff failed: {err}")),

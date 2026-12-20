@@ -59,7 +59,7 @@ mod tests {
             provider: AiProvider::OpenRouter,
             api_key: "sk-or-v1-1234567890abcdef".to_string(),
             base_url: "https://openrouter.ai/api/v1".to_string(),
-            model: "google/gemini-4-helium".to_string(),
+            model: "google/gemini-helium".to_string(),
             swarm_model: DEFAULT_SWARM_MODEL.to_string(),
             image_model: "google/gemini-2.5-flash-image-preview".to_string(),
             allow_image_generation: true,
@@ -77,7 +77,7 @@ mod tests {
         assert_eq!(loaded, cfg);
 
         // Legacy config without `provider` defaults to `openrouter`.
-        let legacy_json = r#"{"api_key":"sk-legacy","model":"google/gemini-4-helium"}"#;
+        let legacy_json = r#"{"api_key":"sk-legacy","model":"google/gemini-helium"}"#;
         let legacy: AiConfig = serde_json::from_str(legacy_json).expect("legacy parse ok");
         assert_eq!(legacy.provider, AiProvider::OpenRouter);
         assert_eq!(legacy.api_key, "sk-legacy");

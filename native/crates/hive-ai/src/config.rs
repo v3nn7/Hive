@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_BASE_URL: &str = "https://openrouter.ai/api/v1";
-pub const DEFAULT_MODEL: &str = "google/gemini-4-helium";
+pub const DEFAULT_MODEL: &str = "google/gemini-helium";
 pub const DEFAULT_SWARM_MODEL: &str = "mistralai/mistral-5-nano";
 
 fn default_base_url() -> String {
