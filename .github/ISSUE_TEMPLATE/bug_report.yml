@@ -39,9 +39,9 @@ body:
       description: Pick the release shown in Help > About.
       options:
         # release-options:start
-        - "1.153.1.8 - latest"
+        - "1.153.1.10 - latest"
+        - "1.153.1.8"
         - "1.153.1.7"
-        - "1.153.1.6"
         # release-options:end
         - Other / not listed
     validations:
