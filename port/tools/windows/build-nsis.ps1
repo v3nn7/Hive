@@ -33,6 +33,13 @@ if (-not $OutputDir) {
 if (-not (Test-Path $SourceDir)) {
     throw "SourceDir not found: $SourceDir. Run package-windows first (or pass -SourceDir)."
 }
+# The host bundle and its node_modules come from package-windows (port/tools/package/app-files.ts); a folder staged by
+# hand installs an app whose extension host never starts.
+foreach ($required in @("resources\app\out-exthost\bootstrap-exthost.js", "resources\app\node_modules", "resources\app\product.json")) {
+    if (-not (Test-Path (Join-Path $SourceDir $required))) {
+        throw "SourceDir is missing $required. Package it with port/tools/windows/package-windows."
+    }
+}
 
 $MakensisCmd = Get-Command makensis -ErrorAction SilentlyContinue
 if ($MakensisCmd) {

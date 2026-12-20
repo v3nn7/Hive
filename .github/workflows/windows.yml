@@ -17,6 +17,10 @@ on:
         description: An Insiders build (quality insider, version <VERSION>-insider)
         type: boolean
         default: false
+      version:
+        description: The product version of a branch build, e.g. 1.153.1 (a tag derives its own)
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -54,6 +58,15 @@ jobs:
           $env:TEMP = $tmp
           cargo test -p app -p config -p diff -p exthost -p files -p search -p storage -p textmate -p updater --locked --no-fail-fast
         working-directory: native
+      # A red run of the app's tests: a harness that dies on an access violation loses libtest's panic output, so the
+      # parallel step above names only the tests whose threads were in flight. One thread attributes the crash.
+      - name: app tests on one thread
+        if: failure()
+        shell: pwsh
+        run: cargo test -p app --bin hive --locked -- --test-threads=1 --nocapture
+        env:
+          RUST_BACKTRACE: full
+        working-directory: native
       # The checks below run after a red test run too: one run shows every failure.
       - name: smoke
         if: ${{ !cancelled() }}
@@ -67,10 +80,13 @@ jobs:
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             version="${GITHUB_REF_NAME#v}"
             export VERSION="${version%.*}"
+          elif [[ -n "$HIVE_VERSION_INPUT" ]]; then
+            export VERSION="$HIVE_VERSION_INPUT"
           fi
           bun port/tools/windows/package-windows
         env:
           PRERELEASE: ${{ ((github.ref_type == 'tag' && endsWith(github.ref, '-insider')) || (github.ref_type != 'tag' && inputs.prerelease)) && '1' || '' }}
+          HIVE_VERSION_INPUT: ${{ inputs.version }}
       - name: packaged smoke
         if: ${{ !cancelled() }}
         run: APP=native/target/Hive-win32-x64/hive.exe port/tools/linux/smoke
