@@ -3,9 +3,6 @@ import { useEffect, useRef, useState } from "react";
 import { Icon } from "./icon";
 import wallpaperDark from "./images/wallpaper-dark.webp";
 import wallpaperLight from "./images/wallpaper-light.webp";
-import { screenshots } from "./seo";
-
-const [screenshot, screenshotLight] = screenshots;
 
 // Hive 1.151.0.3 release notes, opening the VS Code 1.151.0 source, median of 5 runs.
 const benchmark = [
@@ -60,17 +57,103 @@ export function Desktop() {
         </div>
         <span className="tabular-nums">{clock}</span>
       </div>
-      {/* No transform on the window at rest: a half-pixel translate blurs the screenshot in Chrome. */}
-      <picture className="absolute inset-x-0 top-[46px] mx-auto w-[92%] drop-shadow-[0_22px_40px_rgb(0_0_0/0.28)] transition-[filter] duration-500 ease-out-expo group-hover:drop-shadow-[0_30px_60px_rgb(0_0_0/0.36)] sm:w-[74%]">
-        <source srcSet={screenshotLight} media="(prefers-color-scheme: light)" />
-        <img
-          src={screenshot}
-          alt="Hive with the VS Code source open"
-          width="1600"
-          height="1200"
-          className="block w-full motion-safe:animate-window motion-reduce:animate-fade"
-        />
-      </picture>
+      {/* Live obsidian + amber Hive IDE window preview */}
+      <div className="absolute inset-x-0 top-[46px] bottom-[28px] mx-auto flex w-[92%] flex-col overflow-hidden rounded-[10px] border border-[#232730] bg-[#0d0e11] text-[11px] text-[#e6edf3] shadow-[0_24px_60px_rgb(0_0_0/0.6)] sm:w-[82%]">
+        <div className="flex h-7 items-center justify-between border-b border-[#232730] bg-[#111317] px-3">
+          <div className="flex items-center gap-1.5">
+            <span className="size-2.5 rounded-full bg-[#ef4444]/80" />
+            <span className="size-2.5 rounded-full bg-[#f59e0b]/80" />
+            <span className="size-2.5 rounded-full bg-[#22c55e]/80" />
+            <span className="ml-2 text-[10px] text-[#9aa4b2]">Hive — hive-ai-ide</span>
+          </div>
+          <span className="rounded bg-[#16191f] px-2 py-0.5 text-[10px] text-[#6b7280] ring-1 ring-[#232730]">
+            Search files, commands, swarm…
+          </span>
+          <span className="text-[10px] text-[#f59e0b]">v1.152.0.4</span>
+        </div>
+        <div className="flex min-h-0 flex-1">
+          <div className="hidden w-[160px] flex-col border-r border-[#232730] bg-[#111317] p-2 sm:flex">
+            <div className="mb-1.5 text-[9px] font-semibold tracking-wider text-[#6b7280] uppercase">
+              Explorer
+            </div>
+            <div className="space-y-1 text-[10px] text-[#9aa4b2]">
+              <div className="flex items-center justify-between rounded bg-[#16191f] px-1.5 py-0.5 text-[#e6edf3]">
+                <span>crates/hive-ai</span>
+                <span className="text-[9px] text-[#f59e0b]">#01</span>
+              </div>
+              <div className="px-1.5">crates/hive-collab</div>
+              <div className="px-1.5">crates/hive-ui</div>
+              <div className="px-1.5 text-[#fbbf24]">.hive/memory/</div>
+              <div className="pl-3 text-[#6b7280]">architecture.md</div>
+            </div>
+          </div>
+          <div className="flex min-w-0 flex-1 flex-col bg-[#0d0e11]">
+            <div className="flex h-7 items-center border-b border-[#232730] bg-[#111317] text-[10px]">
+              <div className="flex h-full items-center border-t-2 border-t-[#f59e0b] bg-[#0d0e11] px-3 text-[#e6edf3]">
+                hive_ai.rs
+              </div>
+              <div className="px-3 text-[#6b7280]">tools.rs</div>
+              <div className="px-3 text-[#6b7280]">cli_bridge.rs</div>
+            </div>
+            <pre className="min-h-0 flex-1 overflow-hidden p-3 font-mono text-[10px]/relaxed text-[#9aa4b2]">
+              <code>
+                <span className="text-[#f59e0b]">pub enum</span>{" "}
+                <span className="text-[#e6edf3]">AiProvider</span> {"{\n"}
+                {"  "}OpenRouter,{"\n"}
+                {"  "}OpenAiCompatible,{"\n"}
+                {"  "}CliBridge, <span className="text-[#6b7280]">// agy CLI</span>{"\n"}
+                {"}\n\n"}
+                <span className="text-[#22c55e]">// 15 workspace tools + Turbo Mode</span>{"\n"}
+                <span className="text-[#22c55e]">// Real-time ~30 fps SSE streaming</span>
+              </code>
+            </pre>
+          </div>
+          <div className="hidden w-[210px] flex-col border-l border-[#232730] bg-[#111317] p-2 md:flex">
+            <div className="mb-2 grid grid-cols-3 gap-1 rounded bg-[#16191f] p-0.5 text-center text-[9px]">
+              <span className="rounded py-0.5 text-[#9aa4b2]">Single</span>
+              <span className="rounded bg-[#f59e0b] py-0.5 font-semibold text-[#0d0e11]">
+                Swarm
+              </span>
+              <span className="rounded py-0.5 text-[#9aa4b2]">Graph</span>
+            </div>
+            <div className="rounded border border-[#232730] bg-[#16191f] p-2 text-[9px]">
+              <div className="mb-1 flex items-center justify-between text-[#e6edf3]">
+                <span>Swarm Dispatch</span>
+                <span className="text-[#22c55e]">Live</span>
+              </div>
+              <div className="grid grid-cols-10 gap-1 pt-1">
+                {Array.from({ length: 30 }).map((_, i) => (
+                  <span
+                    key={i}
+                    className={`size-2 rounded-[2px] ${
+                      i < 12 ? "bg-[#f59e0b]" : i < 20 ? "bg-[#22c55e]" : "bg-[#232730]"
+                    }`}
+                  />
+                ))}
+              </div>
+            </div>
+            <div className="mt-auto rounded border border-[#f59e0b]/60 bg-[#0d0e11] p-2 text-[9px] text-[#6b7280]">
+              Ask Hive or dispatch swarm…
+              <div className="mt-1.5 flex items-center justify-between">
+                <span className="rounded border border-[#f59e0b]/50 bg-[#261e10] px-1.5 py-0.5 text-[#fbbf24]">
+                  Loop ∞
+                </span>
+                <span className="rounded bg-[#f59e0b] px-2 py-0.5 font-semibold text-[#0d0e11]">
+                  Send
+                </span>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div className="flex h-5 items-center justify-between border-t border-[#232730] bg-[#111317] px-2.5 text-[9px] text-[#9aa4b2]">
+          <div className="flex items-center gap-2">
+            <span className="text-[#f59e0b]">12/60 Drones</span>
+            <span>tokio-pool</span>
+            <span className="text-[#22c55e]">OpenRouter: Connected</span>
+          </div>
+          <span>LAN: QUIC TLS 1.3</span>
+        </div>
+      </div>
       <Benchmark />
     </figure>
   );
