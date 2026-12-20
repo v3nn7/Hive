@@ -10,12 +10,15 @@ pub mod protocol;
 pub mod session;
 pub mod transport;
 
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use quinn::{Endpoint, RecvStream, SendStream};
+use tokio::sync::broadcast;
 use tokio::sync::mpsc::UnboundedSender;
 
 pub use ai_proxy::{AiAuditEvent, AiProxy, AiProxyPolicy, key_fingerprint, scrub_secret};
@@ -223,6 +226,123 @@ fn collect_workspace_snapshot(root: &Path) -> Vec<MemorySyncMsg> {
     out
 }
 
+/// Fast stat-gated workspace diff (`mtime` + `len` checked first so 30 Hz polling
+/// only reads files that actually changed on disk — near-zero CPU when idle).
+fn poll_workspace_changes(
+    root: &Path,
+    stats: &mut HashMap<String, (u128, u64)>,
+    known: &Arc<Mutex<HashMap<String, String>>>,
+    version_counter: &mut u64,
+) -> Vec<MemorySyncMsg> {
+    const MAX_FILES: usize = 200;
+    const MAX_FILE_BYTES: u64 = 256 * 1024;
+    let mut seen = HashMap::<String, (u128, u64)>::new();
+    let mut changes = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if seen.len() >= MAX_FILES {
+                break;
+            }
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if matches!(
+                name.as_str(),
+                ".git" | "target" | "node_modules" | "upstream" | "__pycache__"
+            ) {
+                continue;
+            }
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.is_file() {
+                let Ok(meta) = entry.metadata() else {
+                    continue;
+                };
+                if meta.len() > MAX_FILE_BYTES {
+                    continue;
+                }
+                let Ok(rel) = path.strip_prefix(root) else {
+                    continue;
+                };
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_nanos());
+                let sig = (mtime, meta.len());
+                seen.insert(rel_str.clone(), sig);
+                if stats.get(&rel_str) == Some(&sig) {
+                    continue;
+                }
+                let Ok(content) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
+                let is_new_or_changed = known
+                    .lock()
+                    .ok()
+                    .is_some_and(|mut k| {
+                        if k.get(&rel_str) == Some(&content) {
+                            false
+                        } else {
+                            k.insert(rel_str.clone(), content.clone());
+                            true
+                        }
+                    });
+                if is_new_or_changed {
+                    *version_counter = version_counter.saturating_add(1);
+                    changes.push(MemorySyncMsg {
+                        relative_path: rel_str,
+                        content,
+                        state_version: *version_counter,
+                        deleted: false,
+                    });
+                }
+            }
+        }
+    }
+    // Detect deletions.
+    for old_path in stats.keys() {
+        if !seen.contains_key(old_path) {
+            if let Ok(mut k) = known.lock() {
+                k.remove(old_path);
+            }
+            *version_counter = version_counter.saturating_add(1);
+            changes.push(MemorySyncMsg {
+                relative_path: old_path.clone(),
+                content: String::new(),
+                state_version: *version_counter,
+                deleted: true,
+            });
+        }
+    }
+    *stats = seen;
+    changes
+}
+
+fn apply_sync_file(root: &Path, file: &MemorySyncMsg, known: &Arc<Mutex<HashMap<String, String>>>) -> bool {
+    let Some(target) = safe_join_relative(root, &file.relative_path) else {
+        return false;
+    };
+    if file.deleted {
+        if let Ok(mut k) = known.lock() {
+            k.remove(&file.relative_path);
+        }
+        let _ = std::fs::remove_file(&target);
+        return true;
+    }
+    if let Ok(mut k) = known.lock() {
+        k.insert(file.relative_path.clone(), file.content.clone());
+    }
+    if let Some(parent) = target.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::fs::write(&target, file.content.as_bytes()).is_ok()
+}
+
 fn safe_join_relative(root: &Path, rel: &str) -> Option<PathBuf> {
     let mut out = root.to_path_buf();
     for comp in Path::new(rel).components() {
@@ -282,14 +402,53 @@ impl CollabHost {
             cert_fingerprint: cert_fingerprint.clone(),
         });
 
+        let (sync_bcast, _) = broadcast::channel::<(String, MemorySyncMsg)>(256);
+        let host_known = Arc::new(Mutex::new(HashMap::<String, String>::new()));
+        if let Some(root) = workspace_root.as_deref() {
+            let mut seed_stats = HashMap::new();
+            let mut ver = 0u64;
+            let _ = poll_workspace_changes(root, &mut seed_stats, &host_known, &mut ver);
+            // Spawn 30 Hz (33 ms) realtime stat-gated watcher broadcasting host edits to all peers.
+            let watch_root = root.to_path_buf();
+            let watch_known = host_known.clone();
+            let watch_bcast = sync_bcast.clone();
+            let watch_tx = event_tx.clone();
+            let watch_endpoint = endpoint.clone();
+            tokio::spawn(async move {
+                let mut stats = seed_stats;
+                let mut version = ver;
+                let mut interval = tokio::time::interval(Duration::from_millis(33));
+                loop {
+                    interval.tick().await;
+                    if watch_endpoint.close_reason().is_some() {
+                        break;
+                    }
+                    let changes =
+                        poll_workspace_changes(&watch_root, &mut stats, &watch_known, &mut version);
+                    for msg in changes {
+                        let label = if msg.deleted { "Deleted" } else { "Synced" };
+                        let _ = watch_tx.send(CollabEvent::Status(format!(
+                            "{label}: {}",
+                            msg.relative_path
+                        )));
+                        let _ = watch_bcast.send(("host".to_string(), msg));
+                    }
+                }
+            });
+        }
+
         let accept_endpoint = endpoint.clone();
         let accept_session = session.clone();
         let accept_tx = event_tx;
+        let accept_bcast = sync_bcast;
+        let accept_known = host_known;
         tokio::spawn(async move {
             while let Some(incoming) = accept_endpoint.accept().await {
                 let sess = accept_session.clone();
                 let tx = accept_tx.clone();
                 let ws_root = workspace_root.clone();
+                let bcast = accept_bcast.clone();
+                let known = accept_known.clone();
                 tokio::spawn(async move {
                     let conn = match incoming.await {
                         Ok(c) => c,
@@ -352,10 +511,56 @@ impl CollabHost {
                         .await;
                     }
 
-                    // Keep stream alive until peer disconnects or sends control frames.
+                    // Forward realtime host & peer file changes to this peer.
+                    let mut peer_rx = bcast.subscribe();
+                    let writer_peer_id = peer_id.clone();
+                    let writer_task = tokio::spawn(async move {
+                        while let Ok((origin, msg)) = peer_rx.recv().await {
+                            if origin == writer_peer_id {
+                                continue;
+                            }
+                            if write_control_frame(&mut send, &ControlMessage::MemorySync(msg))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    });
+
+                    // Receive 30 Hz unreliable presence datagrams from this peer.
+                    let dgram_conn = conn.clone();
+                    let dgram_tx = tx.clone();
+                    let dgram_task = tokio::spawn(async move {
+                        while let Ok(bytes) = dgram_conn.read_datagram().await {
+                            if let Ok(update) = decode_frame::<PresenceUpdate>(FrameKind::Presence, &bytes) {
+                                let _ = dgram_tx.send(CollabEvent::Presence(update));
+                            }
+                        }
+                    });
+
+                    // Receive realtime file edits from this peer, write locally, and fan out to others.
                     while let Ok(Some(msg)) = read_control_frame(&mut recv).await {
-                        let _ = tx.send(CollabEvent::Control(msg));
+                        match msg {
+                            ControlMessage::MemorySync(file) => {
+                                if let Some(root) = ws_root.as_deref() {
+                                    if apply_sync_file(root, &file, &known) {
+                                        let label = if file.deleted { "Peer deleted" } else { "Peer synced" };
+                                        let _ = tx.send(CollabEvent::Status(format!(
+                                            "{label}: {}",
+                                            file.relative_path
+                                        )));
+                                        let _ = bcast.send((peer_id.clone(), file));
+                                    }
+                                }
+                            }
+                            other => {
+                                let _ = tx.send(CollabEvent::Control(other));
+                            }
+                        }
                     }
+                    writer_task.abort();
+                    dgram_task.abort();
                     let _ = tx.send(CollabEvent::PeerLeft {
                         peer_id,
                         reason: Some("disconnected".to_string()),
@@ -492,35 +697,88 @@ impl CollabClient {
         let tx = event_tx.clone();
         let endpoint_for_loop = endpoint.clone();
         let conn_for_loop = conn;
+        let client_known = Arc::new(Mutex::new(HashMap::<String, String>::new()));
+        let watch_root = dest_dir.clone();
+        let watch_known = client_known.clone();
+        let watch_tx = event_tx.clone();
         tokio::spawn(async move {
-            let _keep_alive = (endpoint_for_loop, conn_for_loop, send);
+            let _keep_alive = (endpoint_for_loop, conn_for_loop);
+            let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<ControlMessage>();
+            let writer_task = tokio::spawn(async move {
+                while let Some(msg) = out_rx.recv().await {
+                    if write_control_frame(&mut send, &msg).await.is_err() {
+                        break;
+                    }
+                }
+            });
+
             let mut file_count = 0usize;
+            let mut initial_sync_done = false;
+            let mut watcher_task: Option<tokio::task::JoinHandle<()>> = None;
+
             while let Ok(Some(msg)) = read_control_frame(&mut recv).await {
                 match msg {
                     ControlMessage::MemorySync(file) => {
-                        if !file.deleted
-                            && let Some(target) = safe_join_relative(&dest_dir, &file.relative_path)
-                        {
-                            if let Some(parent) = target.parent() {
-                                let _ = std::fs::create_dir_all(parent);
-                            }
-                            if std::fs::write(&target, file.content.as_bytes()).is_ok() {
-                                file_count += 1;
+                        if apply_sync_file(&dest_dir, &file, &client_known) {
+                            file_count += 1;
+                            if initial_sync_done {
+                                let label = if file.deleted { "Deleted live" } else { "Synced live" };
+                                let _ = tx.send(CollabEvent::Status(format!(
+                                    "{label}: {}",
+                                    file.relative_path
+                                )));
                             }
                         }
                     }
                     ControlMessage::ResyncRequest { .. } => {
-                        let _ = tx.send(CollabEvent::WorkspaceSynced {
-                            workspace_name: ws_name.clone(),
-                            dest_dir: dest_dir.clone(),
-                            file_count,
-                        });
+                        if !initial_sync_done {
+                            initial_sync_done = true;
+                            let _ = tx.send(CollabEvent::WorkspaceSynced {
+                                workspace_name: ws_name.clone(),
+                                dest_dir: dest_dir.clone(),
+                                file_count,
+                            });
+                            // Start 30 Hz (33 ms) realtime watcher pushing client edits back to host.
+                            let wr = watch_root.clone();
+                            let wk = watch_known.clone();
+                            let wtx = watch_tx.clone();
+                            let wout = out_tx.clone();
+                            watcher_task = Some(tokio::spawn(async move {
+                                let mut stats = HashMap::new();
+                                let mut version = 0u64;
+                                // Seed stats from already-synced files so we don't echo them back.
+                                let _ = poll_workspace_changes(&wr, &mut stats, &wk, &mut version);
+                                let mut interval = tokio::time::interval(Duration::from_millis(33));
+                                loop {
+                                    interval.tick().await;
+                                    if wout.is_closed() {
+                                        break;
+                                    }
+                                    let changes =
+                                        poll_workspace_changes(&wr, &mut stats, &wk, &mut version);
+                                    for msg in changes {
+                                        let label = if msg.deleted { "Sent delete" } else { "Sent edit" };
+                                        let _ = wtx.send(CollabEvent::Status(format!(
+                                            "{label}: {}",
+                                            msg.relative_path
+                                        )));
+                                        if wout.send(ControlMessage::MemorySync(msg)).is_err() {
+                                            return;
+                                        }
+                                    }
+                                }
+                            }));
+                        }
                     }
                     other => {
                         let _ = tx.send(CollabEvent::Control(other));
                     }
                 }
             }
+            if let Some(wt) = watcher_task {
+                wt.abort();
+            }
+            writer_task.abort();
             let _ = tx.send(CollabEvent::Status("Disconnected from LAN host".to_string()));
         });
 
