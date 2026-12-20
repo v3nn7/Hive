@@ -493,6 +493,7 @@ const WORKBENCH_MENUS: &[Row] = &[
     // walkThrough.contribution.ts
     (MenuId::MenubarHelpMenu, None, "workbench.action.showInteractivePlayground", "Editor Playgrou&&nd", "1_welcome", 3., None, None),
     (MenuId::MenubarHelpMenu, None, "workbench.action.openProcessExplorer", "Open &&Process Explorer", "5_tools", 2., None, None),
+    (MenuId::MenubarHelpMenu, None, "update.check", "Check for &&Updates...", "z_about", 0., None, None),
     // windowActions.ts `ShowAboutDialogAction`: macOS shows it in the application menu.
     (MenuId::MenubarHelpMenu, None, "workbench.action.showAboutDialog", "&&About", "z_about", 1., Some("!isMacNative"), None),
     // preferences.contribution.ts
