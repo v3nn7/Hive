@@ -17,6 +17,7 @@ writeFileSync(
 );
 writeFileSync(`${publicDir}/sitemap.xml`, sitemap());
 export default defineConfig({
+  base: "/Hive/",
   publicDir,
   plugins: [
     tailwindcss(),
