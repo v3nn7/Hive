@@ -48,6 +48,10 @@ pub enum HiveAiPanelEvent {
     ToggleAttachActiveFile,
     ToggleAttachMemoryContext,
     ClearMessages,
+    NewChat,
+    ToggleHistory,
+    LoadChat(String),
+    DeleteChat(String),
     FocusComposer,
     ComposerKeyDown {
         key: String,
@@ -205,6 +209,27 @@ impl HiveAiPanelState {
             }
             HiveAiPanelEvent::ClearMessages => {
                 state.clear_messages();
+                true
+            }
+            HiveAiPanelEvent::NewChat => {
+                state.start_new_chat();
+                true
+            }
+            HiveAiPanelEvent::ToggleHistory => {
+                state.history_open = !state.history_open;
+                if state.history_open {
+                    if let Some(dir) = crate::hive_chat_history::chats_dir() {
+                        state.chat_history = crate::hive_chat_history::list_sessions_from(&dir);
+                    }
+                }
+                true
+            }
+            HiveAiPanelEvent::LoadChat(id) => {
+                state.load_chat_session(&id);
+                true
+            }
+            HiveAiPanelEvent::DeleteChat(id) => {
+                state.delete_chat_session(&id);
                 true
             }
             HiveAiPanelEvent::ComposerKeyDown {
@@ -464,6 +489,9 @@ fn render_header(
     let on_graph = on_event.clone();
     let on_model_click = on_event.clone();
     let on_model_key = on_event.clone();
+    let on_new_chat = on_event.clone();
+    let on_history = on_event.clone();
+    let on_history_list = on_event.clone();
     let on_gear = on_event;
 
     let swarm_label = format!("Swarm ({active_drones}/{MAX_SWARM_DRONES})");
@@ -669,16 +697,71 @@ fn render_header(
         .on_click(move |_, w, c| on_gear(HiveAiPanelEvent::ToggleSettings, w, c))
         .child("⚙");
 
+    let new_chat_btn = div()
+        .id("hive-ai-new-chat")
+        .flex_none()
+        .px(px(6.))
+        .py(px(3.))
+        .rounded(px(5.))
+        .bg(rgb(BG_INPUT))
+        .border_1()
+        .border_color(rgb(BORDER))
+        .text_size(px(11.))
+        .text_color(rgb(TEXT_MUTED))
+        .cursor_pointer()
+        .hover(|s| {
+            s.bg(rgb(BG_HOVER))
+                .text_color(rgb(TEXT_PRIMARY))
+                .border_color(rgb(AMBER))
+        })
+        .on_click(move |_, w, c| on_new_chat(HiveAiPanelEvent::NewChat, w, c))
+        .child("+");
+
+    let hist_count = state.chat_history.len();
+    let history_btn = div()
+        .id("hive-ai-history-toggle")
+        .flex_none()
+        .px(px(6.))
+        .py(px(3.))
+        .rounded(px(5.))
+        .bg(rgb(if state.history_open {
+            BG_AMBER_TINT
+        } else {
+            BG_INPUT
+        }))
+        .border_1()
+        .border_color(rgb(if state.history_open { AMBER } else { BORDER }))
+        .text_size(px(11.))
+        .text_color(rgb(if state.history_open {
+            AMBER_BRIGHT
+        } else {
+            TEXT_MUTED
+        }))
+        .cursor_pointer()
+        .hover(|s| {
+            s.bg(rgb(BG_HOVER))
+                .text_color(rgb(TEXT_PRIMARY))
+                .border_color(rgb(AMBER))
+        })
+        .on_click(move |_, w, c| on_history(HiveAiPanelEvent::ToggleHistory, w, c))
+        .child(if hist_count > 0 {
+            format!("History ({hist_count})")
+        } else {
+            "History".to_string()
+        });
+
     let model_row = div()
         .w_full()
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(6.))
+        .gap(px(5.))
         .child(model_pill)
+        .child(new_chat_btn)
+        .child(history_btn)
         .child(gear_btn);
 
-    div()
+    let mut header = div()
         .w_full()
         .flex_none()
         .px(px(10.))
@@ -690,7 +773,89 @@ fn render_header(
         .flex_col()
         .gap(px(6.))
         .child(tab_bar)
-        .child(model_row)
+        .child(model_row);
+
+    if state.history_open {
+        let mut list = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(3.))
+            .p(px(6.))
+            .rounded(px(6.))
+            .bg(rgb(BG_INPUT))
+            .border_1()
+            .border_color(rgb(BORDER));
+        if state.chat_history.is_empty() {
+            list = list.child(
+                div()
+                    .px(px(6.))
+                    .py(px(4.))
+                    .text_size(px(11.))
+                    .text_color(rgb(TEXT_DIM))
+                    .child("No saved chats yet."),
+            );
+        } else {
+            for entry in state.chat_history.iter().take(12) {
+                let active = state.current_chat_id.as_deref() == Some(entry.id.as_str());
+                let load_id = entry.id.clone();
+                let del_id = entry.id.clone();
+                let on_load = on_history_list.clone();
+                let on_del = on_history_list.clone();
+                list = list.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.))
+                        .px(px(6.))
+                        .py(px(4.))
+                        .rounded(px(4.))
+                        .bg(rgb(if active { BG_AMBER_TINT } else { BG_CARD }))
+                        .border_1()
+                        .border_color(rgb(if active { AMBER } else { BORDER }))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("hive-chat-load-{}", entry.id)))
+                                .flex_1()
+                                .min_w_0()
+                                .cursor_pointer()
+                                .text_size(px(11.))
+                                .text_color(rgb(if active {
+                                    AMBER_BRIGHT
+                                } else {
+                                    TEXT_PRIMARY
+                                }))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .on_click(move |_, w, c| {
+                                    on_load(HiveAiPanelEvent::LoadChat(load_id.clone()), w, c)
+                                })
+                                .child(format!("{} ({})", entry.title, entry.message_count)),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("hive-chat-del-{}", entry.id)))
+                                .flex_none()
+                                .px(px(4.))
+                                .cursor_pointer()
+                                .text_size(px(11.))
+                                .text_color(rgb(TEXT_DIM))
+                                .hover(|s| s.text_color(rgb(RED)))
+                                .on_click(move |_, w, c| {
+                                    on_del(HiveAiPanelEvent::DeleteChat(del_id.clone()), w, c)
+                                })
+                                .child("×"),
+                        ),
+                );
+            }
+        }
+        header = header.child(list);
+    }
+
+    header
 }
 
 fn render_messages(state: &HiveAiState) -> Stateful<Div> {

@@ -148,6 +148,9 @@ pub struct HiveAiState {
     pub improve_loop: crate::hive_loop::LoopState,
     pub cancel_handle: Option<CancelHandle>,
     pub workspace_root: Option<PathBuf>,
+    pub current_chat_id: Option<String>,
+    pub chat_history: Vec<crate::hive_chat_history::ChatSessionSummary>,
+    pub history_open: bool,
     pub test_status: Option<Result<String, String>>,
     next_message_id: u64,
     active_message_id: Option<u64>,
@@ -187,6 +190,9 @@ impl HiveAiState {
             .ok()
             .map(|cwd| scan_memory_nodes(&cwd))
             .unwrap_or_default();
+        let chat_history = crate::hive_chat_history::chats_dir()
+            .map(|dir| crate::hive_chat_history::list_sessions_from(&dir))
+            .unwrap_or_default();
         Self {
             config,
             active_tab: HiveAiTab::Single,
@@ -210,6 +216,9 @@ impl HiveAiState {
             improve_loop: crate::hive_loop::LoopState::new(),
             cancel_handle: None,
             workspace_root: None,
+            current_chat_id: None,
+            chat_history,
+            history_open: false,
             test_status: None,
             next_message_id: 1,
             active_message_id: None,
@@ -404,12 +413,91 @@ impl HiveAiState {
         self.config.attach_active_file = self.attach_active_file;
     }
 
+    /// Persists the current conversation into `~/.hive/chats/<id>.json`.
+    pub fn save_current_chat(&mut self) {
+        if self.messages.is_empty() {
+            return;
+        }
+        let Some(dir) = crate::hive_chat_history::chats_dir() else {
+            return;
+        };
+        let id = self
+            .current_chat_id
+            .get_or_insert_with(crate::hive_chat_history::new_session_id)
+            .clone();
+        let session = crate::hive_chat_history::SavedChatSession {
+            id,
+            title: crate::hive_chat_history::derive_title(&self.messages),
+            updated_at_secs: crate::hive_chat_history::now_unix_secs(),
+            messages: self
+                .messages
+                .iter()
+                .map(crate::hive_chat_history::SavedMessage::from)
+                .collect(),
+        };
+        if crate::hive_chat_history::save_session_to(&dir, &session).is_ok() {
+            self.chat_history = crate::hive_chat_history::list_sessions_from(&dir);
+        }
+    }
+
+    /// Saves the active chat (if non-empty) and starts a brand-new empty session.
+    pub fn start_new_chat(&mut self) {
+        if self.is_streaming {
+            self.stop_streaming();
+        }
+        self.save_current_chat();
+        self.messages.clear();
+        self.current_chat_id = None;
+        self.last_usage = None;
+        self.active_message_id = None;
+        self.history_open = false;
+        self.status_text = "New chat".to_string();
+    }
+
+    /// Restores a saved chat session from `~/.hive/chats/<id>.json`.
+    pub fn load_chat_session(&mut self, id: &str) {
+        if self.is_streaming {
+            self.stop_streaming();
+        }
+        self.save_current_chat();
+        let Some(dir) = crate::hive_chat_history::chats_dir() else {
+            return;
+        };
+        if let Ok(session) = crate::hive_chat_history::load_session_from(&dir, id) {
+            self.messages = session.messages.into_iter().map(DisplayMessage::from).collect();
+            self.next_message_id = self
+                .messages
+                .iter()
+                .map(|m| m.id)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1);
+            self.current_chat_id = Some(session.id);
+            self.history_open = false;
+            self.status_text = format!("Loaded: {}", session.title);
+        }
+    }
+
+    /// Deletes a saved chat session from `~/.hive/chats/<id>.json`.
+    pub fn delete_chat_session(&mut self, id: &str) {
+        let Some(dir) = crate::hive_chat_history::chats_dir() else {
+            return;
+        };
+        let _ = crate::hive_chat_history::delete_session_from(&dir, id);
+        if self.current_chat_id.as_deref() == Some(id) {
+            self.current_chat_id = None;
+        }
+        self.chat_history = crate::hive_chat_history::list_sessions_from(&dir);
+    }
+
     /// Clears conversation history, stopping any active stream first.
     pub fn clear_messages(&mut self) {
         if self.is_streaming {
             self.stop_streaming();
         }
+        self.save_current_chat();
         self.messages.clear();
+        self.current_chat_id = None;
         self.last_usage = None;
         self.active_message_id = None;
         self.status_text.clear();
@@ -817,6 +905,7 @@ impl HiveAiState {
                         Some(usage) => format!("Done · {} tokens", usage.total_tokens),
                         None => "Done".to_string(),
                     };
+                    self.save_current_chat();
                     if self.active_drone_streams.is_empty() {
                         let mut completed_drone: Option<u8> = None;
                         for slot in &mut self.drones {
