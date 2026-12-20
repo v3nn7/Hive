@@ -5,6 +5,7 @@ pub mod hive_ai_markdown;
 pub mod hive_ai_settings_view;
 pub mod hive_ai_view;
 pub mod hive_chat_history;
+pub mod hive_collab_runtime;
 pub mod hive_collab_view;
 pub mod hive_drone_diff;
 pub mod hive_loop;

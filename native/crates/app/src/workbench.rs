@@ -791,15 +791,43 @@ impl Render for Workbench {
         self.with_group(main_group, |workbench| workbench.sync_window_title(window));
         // The labels drawn above asked for the decorations they lack.
         self.send_decoration_requests(window.current_view(), cx);
+        {
+            static HANDLED_DEEP_LINK: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !HANDLED_DEEP_LINK.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                if let Some(link) = std::env::args().find(|a| a.starts_with("hive://") && a.contains("pin=")) {
+                    self.settings_modal.open_section(hive_settings_modal::SettingsSection::LanCollab);
+                    self.settings_modal.join_lan_link(link);
+                }
+            }
+        }
+        self.settings_modal.poll_lan_events();
         let settings_modal = if self.settings_modal.open {
             let view = cx.entity().downgrade();
             let on_event = move |event: hive_settings_modal::SettingsModalEvent, window: &mut Window, cx: &mut gpui::App| {
+                let clipboard_text = cx.read_from_clipboard().and_then(|item| item.text());
                 let _ = view.update(cx, |workbench, cx| {
+                    workbench.hive_ai.workspace_root = workbench
+                        .folder
+                        .as_ref()
+                        .and_then(|tree| tree.workspace.folders.first().map(|f| f.fs_path().to_path_buf()));
                     let is_copy_join_link = matches!(
                         event,
                         hive_settings_modal::SettingsModalEvent::CopyJoinLink
                     );
-                    if workbench.settings_modal.apply_event(event, &mut workbench.hive_ai) {
+                    let is_join_clipboard = matches!(
+                        event,
+                        hive_settings_modal::SettingsModalEvent::JoinLanFromClipboard
+                    );
+                    if is_join_clipboard {
+                        if let Some(link) = clipboard_text.filter(|t| !t.trim().is_empty()) {
+                            workbench.settings_modal.join_lan_link(link);
+                        } else {
+                            workbench.settings_modal.status_message =
+                                "Clipboard is empty — copy a hive://<ip>:<port>?pin=... link first".to_string();
+                        }
+                        cx.notify();
+                    } else if workbench.settings_modal.apply_event(event, &mut workbench.hive_ai) {
                         if is_copy_join_link
                             && let Some(link) = workbench.settings_modal.join_link()
                         {
