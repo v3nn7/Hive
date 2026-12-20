@@ -1984,13 +1984,13 @@ fn swatch_chip(label: &'static str, color: u32) -> Div {
 }
 
 fn action_button(
-    id: &'static str,
+    id: impl Into<SharedString>,
     label: &'static str,
     primary_tint: bool,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> gpui::Stateful<Div> {
     div()
-        .id(id)
+        .id(id.into())
         .px(px(10.))
         .py(px(5.))
         .rounded(px(6.))
