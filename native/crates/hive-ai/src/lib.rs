@@ -19,8 +19,9 @@ pub use cli_bridge::{
 };
 pub use client::{HIVE_SYSTEM_PROMPT, HTTP_REFERER, OpenRouterClient, X_TITLE};
 pub use config::{
-    AiConfig, AiProvider, DEFAULT_BASE_URL, DEFAULT_MODEL, DEFAULT_SWARM_MODEL, config_path,
-    load_config, load_config_from, save_config, save_config_to,
+    AiConfig, AiProvider, DEFAULT_BASE_URL, DEFAULT_MODEL, DEFAULT_OPENCODE_GO_BASE_URL,
+    DEFAULT_OPENCODE_ZEN_BASE_URL, DEFAULT_SWARM_MODEL, config_path, load_config, load_config_from,
+    save_config, save_config_to,
 };
 pub use image_gen::{
     ImageGenRequest, ImageGenResult, decode_base64, extract_image_base64, generate_image_async,
@@ -59,6 +60,8 @@ mod tests {
             provider: AiProvider::OpenRouter,
             api_key: "sk-or-v1-1234567890abcdef".to_string(),
             base_url: "https://openrouter.ai/api/v1".to_string(),
+            opencode_api_key: String::new(),
+            opencode_base_url: String::new(),
             model: "google/gemini-helium".to_string(),
             swarm_model: DEFAULT_SWARM_MODEL.to_string(),
             image_model: "google/gemini-2.5-flash-image-preview".to_string(),
@@ -76,13 +79,137 @@ mod tests {
         let loaded = load_config_from(&path).expect("load config should succeed");
         assert_eq!(loaded, cfg);
 
-        // Legacy config without `provider` defaults to `openrouter`.
+        // Legacy config without `provider` or `opencode_*` fields defaults cleanly.
         let legacy_json = r#"{"api_key":"sk-legacy","model":"google/gemini-helium"}"#;
         let legacy: AiConfig = serde_json::from_str(legacy_json).expect("legacy parse ok");
         assert_eq!(legacy.provider, AiProvider::OpenRouter);
         assert_eq!(legacy.api_key, "sk-legacy");
+        assert_eq!(legacy.opencode_api_key, "");
+        assert_eq!(legacy.opencode_base_url, "");
 
         let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn opencode_providers_serde_roundtrip() {
+        for (provider, expected_json, expected_label) in [
+            (AiProvider::OpencodeZen, "\"opencode_zen\"", "OpenCode Zen"),
+            (AiProvider::OpencodeGo, "\"opencode_go\"", "OpenCode Go"),
+        ] {
+            assert_eq!(provider.label(), expected_label);
+            let encoded = serde_json::to_string(&provider).expect("serialize provider");
+            assert_eq!(encoded, expected_json);
+            let decoded: AiProvider = serde_json::from_str(&encoded).expect("deserialize provider");
+            assert_eq!(decoded, provider);
+
+            let cfg = AiConfig {
+                provider,
+                opencode_api_key: "oc-secret".to_string(),
+                opencode_base_url: "https://example.invalid/v1/".to_string(),
+                ..Default::default()
+            };
+            let cfg_json = serde_json::to_string(&cfg).expect("serialize config");
+            let cfg_decoded: AiConfig = serde_json::from_str(&cfg_json).expect("deserialize config");
+            assert_eq!(cfg_decoded, cfg);
+        }
+    }
+
+    #[test]
+    fn opencode_effective_base_url_and_api_key_resolution() {
+        // Default OpenCode Zen & Go base URLs.
+        let zen = AiConfig {
+            provider: AiProvider::OpencodeZen,
+            ..Default::default()
+        };
+        assert_eq!(zen.effective_base_url(), DEFAULT_OPENCODE_ZEN_BASE_URL);
+
+        let go = AiConfig {
+            provider: AiProvider::OpencodeGo,
+            ..Default::default()
+        };
+        assert_eq!(go.effective_base_url(), DEFAULT_OPENCODE_GO_BASE_URL);
+
+        // Custom opencode_base_url override trims whitespace and trailing slashes.
+        let zen_override = AiConfig {
+            provider: AiProvider::OpencodeZen,
+            opencode_base_url: "  https://custom.opencode.test/zen/v1/// ".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            zen_override.effective_base_url(),
+            "https://custom.opencode.test/zen/v1"
+        );
+
+        let go_override = AiConfig {
+            provider: AiProvider::OpencodeGo,
+            opencode_base_url: "https://custom.opencode.test/go/v1/".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            go_override.effective_base_url(),
+            "https://custom.opencode.test/go/v1"
+        );
+
+        // OpenRouter and OpenAI-Compatible keep using `base_url` and `api_key`.
+        let or_cfg = AiConfig {
+            provider: AiProvider::OpenRouter,
+            api_key: "sk-or-123".to_string(),
+            base_url: "https://openrouter.ai/api/v1/".to_string(),
+            opencode_api_key: "oc-ignored".to_string(),
+            opencode_base_url: "https://ignored.test/v1".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(or_cfg.effective_base_url(), "https://openrouter.ai/api/v1");
+        assert_eq!(or_cfg.effective_api_key_with_env(Some("oc-env")), "sk-or-123");
+
+        let oai_cfg = AiConfig {
+            provider: AiProvider::OpenAiCompatible,
+            api_key: "sk-oai-456".to_string(),
+            base_url: "http://localhost:1234/v1/".to_string(),
+            opencode_api_key: "oc-ignored".to_string(),
+            opencode_base_url: "https://ignored.test/v1".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(oai_cfg.effective_base_url(), "http://localhost:1234/v1");
+        assert_eq!(
+            oai_cfg.effective_api_key_with_env(Some("oc-env")),
+            "sk-oai-456"
+        );
+
+        // Precedence for OpenCode providers: opencode_api_key > api_key > OPENCODE_API_KEY env var.
+        let key_all = AiConfig {
+            provider: AiProvider::OpencodeZen,
+            opencode_api_key: "  oc-primary  ".to_string(),
+            api_key: "sk-fallback".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            key_all.effective_api_key_with_env(Some("oc-env")),
+            "oc-primary"
+        );
+
+        let key_fallback = AiConfig {
+            provider: AiProvider::OpencodeGo,
+            opencode_api_key: "   ".to_string(),
+            api_key: "  sk-fallback  ".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            key_fallback.effective_api_key_with_env(Some("oc-env")),
+            "sk-fallback"
+        );
+
+        let key_env = AiConfig {
+            provider: AiProvider::OpencodeZen,
+            opencode_api_key: String::new(),
+            api_key: String::new(),
+            ..Default::default()
+        };
+        assert_eq!(
+            key_env.effective_api_key_with_env(Some("  oc-from-env  ")),
+            "oc-from-env"
+        );
+        assert_eq!(key_env.effective_api_key_with_env(None), "");
     }
 
     #[test]

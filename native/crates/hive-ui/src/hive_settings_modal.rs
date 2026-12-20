@@ -10,7 +10,9 @@ use gpui::{
     App, Div, FocusHandle, FontWeight, MouseButton, SharedString, Window, div, prelude::*, px,
     rgb, rgba,
 };
-use hive_ai::{DEFAULT_BASE_URL, DEFAULT_MODEL};
+use hive_ai::{
+    DEFAULT_BASE_URL, DEFAULT_MODEL, DEFAULT_OPENCODE_GO_BASE_URL, DEFAULT_OPENCODE_ZEN_BASE_URL,
+};
 
 use crate::hive_ai::{HiveAiState, MAX_SWARM_DRONES};
 
@@ -66,7 +68,7 @@ impl SettingsSection {
     pub fn subtitle(self) -> &'static str {
         match self {
             Self::General => "Appearance, typography, density, and workspace startup preferences.",
-            Self::AiOpenRouter => "OpenRouter API credentials, endpoint, model, and prompt defaults.",
+            Self::AiOpenRouter => "AI provider credentials, endpoint, model, and prompt defaults.",
             Self::SwarmMemory => "Concurrent drone limits, .hive/memory storage, and diff safety guards.",
             Self::LanCollab => "Peer-to-peer LAN session hooks, join link, permissions, and rate limits.",
             Self::Keybindings => "Searchable reference of Hive keyboard shortcuts.",
@@ -90,6 +92,8 @@ impl SettingsSection {
 pub enum AiInputField {
     ApiKey,
     BaseUrl,
+    OpencodeApiKey,
+    OpencodeBaseUrl,
     Model,
     SwarmModel,
     ImageModel,
@@ -103,7 +107,9 @@ impl AiInputField {
     fn next(self) -> Self {
         match self {
             Self::ApiKey => Self::BaseUrl,
-            Self::BaseUrl => Self::Model,
+            Self::BaseUrl => Self::OpencodeApiKey,
+            Self::OpencodeApiKey => Self::OpencodeBaseUrl,
+            Self::OpencodeBaseUrl => Self::Model,
             Self::Model => Self::SwarmModel,
             Self::SwarmModel => Self::ImageModel,
             Self::ImageModel => Self::CliBinaryPath,
@@ -118,7 +124,9 @@ impl AiInputField {
         match self {
             Self::ApiKey => Self::SystemPrompt,
             Self::BaseUrl => Self::ApiKey,
-            Self::Model => Self::BaseUrl,
+            Self::OpencodeApiKey => Self::BaseUrl,
+            Self::OpencodeBaseUrl => Self::OpencodeApiKey,
+            Self::Model => Self::OpencodeBaseUrl,
             Self::SwarmModel => Self::Model,
             Self::ImageModel => Self::SwarmModel,
             Self::CliBinaryPath => Self::ImageModel,
@@ -137,6 +145,8 @@ pub enum SettingsModalEvent {
     ResetDefaults,
     ToggleShowApiKey,
     ClearApiKey,
+    ClearOpencodeApiKey,
+    ClearOpencodeBaseUrl,
     SaveAi,
     TestConnection,
     ToggleAutoSync,
@@ -289,6 +299,8 @@ impl HiveSettingsModalState {
         match field {
             AiInputField::ApiKey => &hive_ai.config.api_key,
             AiInputField::BaseUrl => &hive_ai.config.base_url,
+            AiInputField::OpencodeApiKey => &hive_ai.config.opencode_api_key,
+            AiInputField::OpencodeBaseUrl => &hive_ai.config.opencode_base_url,
             AiInputField::Model => &hive_ai.config.model,
             AiInputField::SwarmModel => &hive_ai.config.swarm_model,
             AiInputField::ImageModel => &hive_ai.config.image_model,
@@ -475,6 +487,24 @@ impl HiveSettingsModalState {
                 self.status_message = "API key cleared (click Save to persist)".to_string();
                 true
             }
+            SettingsModalEvent::ClearOpencodeApiKey => {
+                hive_ai.config.opencode_api_key.clear();
+                hive_ai.test_status = None;
+                self.api_key_visible = false;
+                self.status_message = "OpenCode API key cleared (click Save to persist)".to_string();
+                true
+            }
+            SettingsModalEvent::ClearOpencodeBaseUrl => {
+                hive_ai.config.opencode_base_url.clear();
+                hive_ai.test_status = None;
+                if self.active_field == Some(AiInputField::OpencodeBaseUrl) {
+                    self.cursor = 0;
+                    self.sel_anchor = None;
+                }
+                self.status_message =
+                    "OpenCode Base URL reset to default (click Save to persist)".to_string();
+                true
+            }
             SettingsModalEvent::SaveAi => {
                 self.max_drones = self.max_drones.clamp(MIN_DRONES, MAX_DRONES);
                 let config = hive_ai.config.clone();
@@ -490,7 +520,8 @@ impl HiveSettingsModalState {
             }
             SettingsModalEvent::TestConnection => {
                 hive_ai.start_test_connection(None);
-                self.status_message = "Testing OpenRouter connection...".to_string();
+                self.status_message =
+                    format!("Testing {} connection...", hive_ai.config.provider.label());
                 true
             }
             SettingsModalEvent::ToggleAutoSync => {
@@ -712,6 +743,8 @@ impl HiveSettingsModalState {
                     let target: &mut String = match field {
                         AiInputField::ApiKey => &mut hive_ai.config.api_key,
                         AiInputField::BaseUrl => &mut hive_ai.config.base_url,
+                        AiInputField::OpencodeApiKey => &mut hive_ai.config.opencode_api_key,
+                        AiInputField::OpencodeBaseUrl => &mut hive_ai.config.opencode_base_url,
                         AiInputField::Model => &mut hive_ai.config.model,
                         AiInputField::SwarmModel => &mut hive_ai.config.swarm_model,
                         AiInputField::ImageModel => &mut hive_ai.config.image_model,
@@ -1744,6 +1777,284 @@ fn render_ai_section(
                     })),
             );
         column = column.child(cli_card);
+    } else if matches!(
+        hive_ai.config.provider,
+        hive_ai::AiProvider::OpencodeZen | hive_ai::AiProvider::OpencodeGo
+    ) {
+        let is_go = hive_ai.config.provider == hive_ai::AiProvider::OpencodeGo;
+        let default_url = if is_go {
+            DEFAULT_OPENCODE_GO_BASE_URL
+        } else {
+            DEFAULT_OPENCODE_ZEN_BASE_URL
+        };
+        let effective_url = hive_ai.config.effective_base_url();
+        let status_prefix = if is_go {
+            "OpenCode Go Plan"
+        } else {
+            "OpenCode Zen API"
+        };
+        let raw_oc_key = hive_ai.config.opencode_api_key.trim();
+        let has_effective_key = !hive_ai.config.effective_api_key().trim().is_empty();
+        let key_badge_label = if has_effective_key {
+            "Key set"
+        } else {
+            "Missing key"
+        };
+        let (key_badge_color, key_badge_bg) = if has_effective_key {
+            (GREEN, GREEN_DIFF_BG)
+        } else {
+            (AMBER_BRIGHT, BG_AMBER_TINT)
+        };
+
+        let oc_key_focused = modal.active_field == Some(AiInputField::OpencodeApiKey);
+        let oc_display_value = if raw_oc_key.is_empty() {
+            String::new()
+        } else if modal.api_key_visible {
+            raw_oc_key.to_string()
+        } else {
+            "•".repeat(raw_oc_key.chars().count())
+        };
+        let focus_oc_key_cb = on_event.clone();
+        let mut oc_key_box = div()
+            .id("hive-settings-opencode-key-input")
+            .w_full()
+            .px(px(10.))
+            .py(px(7.))
+            .rounded(px(6.))
+            .bg(rgb(BG_INPUT))
+            .border_1()
+            .border_color(rgb(if oc_key_focused { AMBER } else { BORDER }))
+            .hover(|s| s.border_color(rgb(if oc_key_focused { AMBER_BRIGHT } else { TEXT_DIM })))
+            .cursor_text()
+            .text_size(px(12.))
+            .text_color(rgb(if oc_display_value.is_empty() {
+                TEXT_DIM
+            } else {
+                TEXT_PRIMARY
+            }))
+            .overflow_hidden()
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                focus_oc_key_cb(
+                    SettingsModalEvent::FocusField(AiInputField::OpencodeApiKey),
+                    window,
+                    cx,
+                );
+            });
+        if oc_display_value.is_empty() {
+            oc_key_box = oc_key_box.child(if oc_key_focused {
+                "|Paste or type OpenCode API key (Ctrl+V)"
+            } else {
+                "Not configured (or set OPENCODE_API_KEY)"
+            });
+        } else if oc_key_focused {
+            let chars: Vec<char> = oc_display_value.chars().collect();
+            let len = chars.len();
+            let cur = modal.cursor.min(len);
+            if let Some((lo, hi)) = modal.selection_range(len) {
+                let before: String = chars[..lo].iter().collect();
+                let selected: String = chars[lo..hi].iter().collect();
+                let after: String = chars[hi..].iter().collect();
+                oc_key_box = oc_key_box.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .child(before)
+                        .child(
+                            div()
+                                .bg(rgb(BG_AMBER_TINT))
+                                .text_color(rgb(AMBER_BRIGHT))
+                                .child(selected),
+                        )
+                        .child(after),
+                );
+            } else {
+                let before: String = chars[..cur].iter().collect();
+                let after: String = chars[cur..].iter().collect();
+                oc_key_box = oc_key_box.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .child(before)
+                        .child(div().w(px(1.5)).h(px(14.)).bg(rgb(AMBER_BRIGHT)))
+                        .child(after),
+                );
+            }
+        } else {
+            oc_key_box = oc_key_box.child(oc_display_value);
+        }
+
+        let oc_paste_cb = on_event.clone();
+        let oc_toggle_key_cb = on_event.clone();
+        let oc_clear_key_cb = on_event.clone();
+        let oc_save_cb = on_event.clone();
+        let oc_test_cb = on_event.clone();
+        let oc_default_url_cb = on_event.clone();
+        let oc_card_title = if is_go { "OpenCode Go" } else { "OpenCode Zen" };
+
+        let opencode_card = settings_card(oc_card_title)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .px(px(8.))
+                            .py(px(3.))
+                            .rounded(px(999.))
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .bg(rgb(BG_INPUT))
+                            .text_size(px(10.5))
+                            .text_color(rgb(TEXT_MUTED))
+                            .child(format!("{status_prefix} · {effective_url}")),
+                    )
+                    .child(
+                        div()
+                            .px(px(8.))
+                            .py(px(3.))
+                            .rounded(px(999.))
+                            .border_1()
+                            .border_color(rgb(key_badge_color))
+                            .bg(rgb(key_badge_bg))
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(key_badge_color))
+                            .child(key_badge_label),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(TEXT_MUTED))
+                            .child("OpenCode API Key"),
+                    )
+                    .child(oc_key_box),
+            )
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(rgb(TEXT_DIM))
+                    .child(
+                        "If left blank, Hive falls back to the OPENCODE_API_KEY environment variable.",
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(action_button(
+                        "hive-settings-opencode-paste-key",
+                        "Paste",
+                        false,
+                        move |window, cx| {
+                            let paste = cx.read_from_clipboard().and_then(|item| item.text());
+                            oc_paste_cb(
+                                SettingsModalEvent::KeyInput {
+                                    key: "v".to_string(),
+                                    text: None,
+                                    paste,
+                                    shift: false,
+                                    ctrl: false,
+                                },
+                                window,
+                                cx,
+                            );
+                        },
+                    ))
+                    .child(action_button(
+                        "hive-settings-opencode-toggle-key",
+                        if modal.api_key_visible {
+                            "Hide Key"
+                        } else {
+                            "Show Key"
+                        },
+                        false,
+                        move |window, cx| {
+                            oc_toggle_key_cb(SettingsModalEvent::ToggleShowApiKey, window, cx)
+                        },
+                    ))
+                    .child(action_button(
+                        "hive-settings-opencode-clear-key",
+                        "Clear Key",
+                        false,
+                        move |window, cx| {
+                            oc_clear_key_cb(SettingsModalEvent::ClearOpencodeApiKey, window, cx)
+                        },
+                    ))
+                    .child(action_button(
+                        "hive-settings-opencode-save",
+                        "Save AI Config",
+                        true,
+                        move |window, cx| oc_save_cb(SettingsModalEvent::SaveAi, window, cx),
+                    ))
+                    .child(action_button(
+                        "hive-settings-opencode-test",
+                        "Test Connection",
+                        false,
+                        move |window, cx| {
+                            oc_test_cb(SettingsModalEvent::TestConnection, window, cx)
+                        },
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(endpoint_input(
+                        "hive-settings-opencode-base-url",
+                        "Base URL Override (blank = default)",
+                        hive_ai.config.opencode_base_url.clone(),
+                        default_url,
+                        AiInputField::OpencodeBaseUrl,
+                        false,
+                    ))
+                    .child(
+                        div().flex().flex_row().justify_end().child(action_button(
+                            "hive-settings-opencode-default-url",
+                            "Use Default",
+                            false,
+                            move |window, cx| {
+                                oc_default_url_cb(
+                                    SettingsModalEvent::ClearOpencodeBaseUrl,
+                                    window,
+                                    cx,
+                                )
+                            },
+                        )),
+                    ),
+            )
+            .child(endpoint_input(
+                "hive-settings-opencode-model",
+                "Single / Orchestrator Model ID",
+                hive_ai.config.model.clone(),
+                DEFAULT_MODEL,
+                AiInputField::Model,
+                false,
+            ))
+            .child(endpoint_input(
+                "hive-settings-opencode-swarm-model",
+                "Swarm / Drone Model ID",
+                hive_ai.config.swarm_model.clone(),
+                hive_ai::DEFAULT_SWARM_MODEL,
+                AiInputField::SwarmModel,
+                false,
+            ));
+        column = column.child(opencode_card);
     } else {
         column = column.child(key_card).child(endpoint_card);
     }

@@ -119,11 +119,12 @@ impl OpenRouterClient {
         cancel: CancelHandle,
         tx: mpsc::UnboundedSender<StreamEvent>,
     ) {
-        let api_key = config.api_key.trim();
+        let api_key = config.effective_api_key();
         if api_key.is_empty() {
-            let _ = tx.send(StreamEvent::Error(
-                "Missing OpenRouter API key. Configure it in Hive AI Settings.".to_string(),
-            ));
+            let _ = tx.send(StreamEvent::Error(format!(
+                "Missing {} API key. Configure it in Hive AI Settings.",
+                config.provider.label()
+            )));
             return;
         }
         if config.model.trim().is_empty() {
@@ -133,7 +134,7 @@ impl OpenRouterClient {
             return;
         }
 
-        let headers = match build_headers(api_key) {
+        let headers = match build_headers(&api_key) {
             Ok(h) => h,
             Err(err) => {
                 let _ = tx.send(StreamEvent::Error(err.to_string()));
@@ -141,7 +142,7 @@ impl OpenRouterClient {
             }
         };
 
-        let url = format!("{}/chat/completions", config.trimmed_base_url());
+        let url = format!("{}/chat/completions", config.effective_base_url());
         let body =
             Self::build_chat_request_with_tools(config, messages, include_orchestrator_tools);
         let mut wire_messages: Vec<serde_json::Value> =
@@ -419,12 +420,12 @@ impl OpenRouterClient {
 
     /// Validates the API key and pings `{base_url}/models`.
     pub async fn test_connection(&self, config: &AiConfig) -> Result<String> {
-        let api_key = config.api_key.trim();
+        let api_key = config.effective_api_key();
         if api_key.is_empty() {
             return Err(anyhow!("API key is empty"));
         }
-        let headers = build_headers(api_key)?;
-        let url = format!("{}/models", config.trimmed_base_url());
+        let headers = build_headers(&api_key)?;
+        let url = format!("{}/models", config.effective_base_url());
         let response = self
             .http
             .get(&url)
@@ -448,7 +449,7 @@ impl OpenRouterClient {
             .ok();
         match count {
             Some(n) => Ok(format!("Connected ({n} models available)")),
-            None => Ok("Connected to OpenRouter".to_string()),
+            None => Ok(format!("Connected to {}", config.provider.label())),
         }
     }
 }

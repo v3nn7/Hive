@@ -7,6 +7,8 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_BASE_URL: &str = "https://openrouter.ai/api/v1";
+pub const DEFAULT_OPENCODE_ZEN_BASE_URL: &str = "https://opencode.ai/zen/v1";
+pub const DEFAULT_OPENCODE_GO_BASE_URL: &str = "https://opencode.ai/zen/go/v1";
 pub const DEFAULT_MODEL: &str = "google/gemini-helium";
 pub const DEFAULT_SWARM_MODEL: &str = "mistralai/mistral-5-nano";
 
@@ -33,16 +35,28 @@ pub enum AiProvider {
     #[default]
     OpenRouter,
     OpenAiCompatible,
+    #[serde(rename = "opencode_zen")]
+    OpencodeZen,
+    #[serde(rename = "opencode_go")]
+    OpencodeGo,
     CliBridge,
 }
 
 impl AiProvider {
-    pub const ALL: [Self; 3] = [Self::OpenRouter, Self::OpenAiCompatible, Self::CliBridge];
+    pub const ALL: [Self; 5] = [
+        Self::OpenRouter,
+        Self::OpenAiCompatible,
+        Self::OpencodeZen,
+        Self::OpencodeGo,
+        Self::CliBridge,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::OpenRouter => "OpenRouter",
             Self::OpenAiCompatible => "OpenAI-Compatible",
+            Self::OpencodeZen => "OpenCode Zen",
+            Self::OpencodeGo => "OpenCode Go",
             Self::CliBridge => "Antigravity CLI (agy)",
         }
     }
@@ -58,6 +72,12 @@ pub struct AiConfig {
     pub api_key: String,
     #[serde(default = "default_base_url")]
     pub base_url: String,
+    /// Optional API key override for OpenCode Zen / Go (falls back to `api_key`, then `OPENCODE_API_KEY`).
+    #[serde(default)]
+    pub opencode_api_key: String,
+    /// Optional base URL override for OpenCode Zen / Go.
+    #[serde(default)]
+    pub opencode_base_url: String,
     #[serde(default = "default_model")]
     pub model: String,
     #[serde(default = "default_swarm_model")]
@@ -94,6 +114,8 @@ impl Default for AiConfig {
             provider: AiProvider::OpenRouter,
             api_key: String::new(),
             base_url: default_base_url(),
+            opencode_api_key: String::new(),
+            opencode_base_url: String::new(),
             model: default_model(),
             swarm_model: default_swarm_model(),
             image_model: String::new(),
@@ -142,6 +164,64 @@ impl AiConfig {
     /// Returns `base_url` without trailing slashes.
     pub fn trimmed_base_url(&self) -> &str {
         self.base_url.trim().trim_end_matches('/')
+    }
+
+    /// Resolves the active API key for the selected provider.
+    ///
+    /// For `OpencodeZen` and `OpencodeGo`, checks `opencode_api_key`, then `api_key`,
+    /// and finally the `OPENCODE_API_KEY` environment variable.
+    pub fn effective_api_key(&self) -> String {
+        let env_key = match self.provider {
+            AiProvider::OpencodeZen | AiProvider::OpencodeGo => {
+                std::env::var("OPENCODE_API_KEY").ok()
+            }
+            _ => None,
+        };
+        self.effective_api_key_with_env(env_key.as_deref())
+    }
+
+    pub(crate) fn effective_api_key_with_env(&self, env_key: Option<&str>) -> String {
+        match self.provider {
+            AiProvider::OpencodeZen | AiProvider::OpencodeGo => {
+                let opencode_key = self.opencode_api_key.trim();
+                if !opencode_key.is_empty() {
+                    return opencode_key.to_string();
+                }
+                let fallback_key = self.api_key.trim();
+                if !fallback_key.is_empty() {
+                    return fallback_key.to_string();
+                }
+                env_key.map(str::trim).unwrap_or_default().to_string()
+            }
+            AiProvider::OpenRouter | AiProvider::OpenAiCompatible | AiProvider::CliBridge => {
+                self.api_key.trim().to_string()
+            }
+        }
+    }
+
+    /// Resolves the active base URL (without trailing slashes) for the selected provider.
+    pub fn effective_base_url(&self) -> String {
+        match self.provider {
+            AiProvider::OpencodeZen => {
+                let trimmed = self.opencode_base_url.trim().trim_end_matches('/');
+                if trimmed.is_empty() {
+                    DEFAULT_OPENCODE_ZEN_BASE_URL.to_string()
+                } else {
+                    trimmed.to_string()
+                }
+            }
+            AiProvider::OpencodeGo => {
+                let trimmed = self.opencode_base_url.trim().trim_end_matches('/');
+                if trimmed.is_empty() {
+                    DEFAULT_OPENCODE_GO_BASE_URL.to_string()
+                } else {
+                    trimmed.to_string()
+                }
+            }
+            AiProvider::OpenRouter | AiProvider::OpenAiCompatible | AiProvider::CliBridge => {
+                self.trimmed_base_url().to_string()
+            }
+        }
     }
 }
 

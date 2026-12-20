@@ -229,9 +229,10 @@ impl HiveAiState {
         }
     }
 
-    /// Returns true when an OpenRouter API key is configured.
+    /// Returns true when the active provider has an API key configured.
     pub fn is_openrouter_connected(&self) -> bool {
-        !self.config.api_key.trim().is_empty() && matches!(self.test_status, None | Some(Ok(_)))
+        !self.config.effective_api_key().trim().is_empty()
+            && matches!(self.test_status, None | Some(Ok(_)))
     }
 
     /// Returns `(running_or_editing, done, failed)` counts across all 60 drone slots.
@@ -552,8 +553,15 @@ impl HiveAiState {
         if prompt.is_empty() {
             return false;
         }
-        if self.config.api_key.trim().is_empty() {
-            self.status_text = "Set your OpenRouter API key in Settings".to_string();
+        if self.config.provider != hive_ai::AiProvider::CliBridge
+            && self.config.effective_api_key().trim().is_empty()
+        {
+            self.status_text = match self.config.provider {
+                hive_ai::AiProvider::OpencodeZen | hive_ai::AiProvider::OpencodeGo => {
+                    "Set your OpenCode API key in Settings (or OPENCODE_API_KEY)".to_string()
+                }
+                _ => "Set your OpenRouter API key in Settings".to_string(),
+            };
             return false;
         }
         let client = match self.ensure_client() {

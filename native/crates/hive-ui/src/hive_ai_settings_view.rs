@@ -156,6 +156,8 @@ impl HiveAiSettingsState {
             provider: existing.provider,
             api_key: self.api_key.trim().to_owned(),
             base_url: base_url.to_owned(),
+            opencode_api_key: existing.opencode_api_key.clone(),
+            opencode_base_url: existing.opencode_base_url.clone(),
             model: model.to_owned(),
             swarm_model: existing.swarm_model.clone(),
             image_model: existing.image_model.clone(),
