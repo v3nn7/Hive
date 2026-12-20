@@ -147,6 +147,7 @@ pub struct HiveAiState {
     pub memory_nodes: Vec<MemoryNode>,
     pub improve_loop: crate::hive_loop::LoopState,
     pub cancel_handle: Option<CancelHandle>,
+    pub workspace_root: Option<PathBuf>,
     pub test_status: Option<Result<String, String>>,
     next_message_id: u64,
     active_message_id: Option<u64>,
@@ -207,6 +208,7 @@ impl HiveAiState {
             memory_nodes,
             improve_loop: crate::hive_loop::LoopState::new(),
             cancel_handle: None,
+            workspace_root: None,
             test_status: None,
             next_message_id: 1,
             active_message_id: None,
@@ -517,7 +519,10 @@ impl HiveAiState {
         });
 
         if self.config.provider == hive_ai::AiProvider::CliBridge {
-            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let cwd = self
+                .workspace_root
+                .clone()
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
             let config = self.config.clone();
             let cli_prompt = user_content;
             let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
@@ -543,8 +548,14 @@ impl HiveAiState {
         let cancel = CancelHandle::new();
         let task_cancel = cancel.clone();
 
+        let workspace_root = self
+            .workspace_root
+            .clone()
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
         ai_runtime().spawn(async move {
-            client.stream_chat(&config, request_messages, task_cancel, tx).await;
+            client
+                .stream_chat_in_dir(&config, request_messages, workspace_root, task_cancel, tx)
+                .await;
         });
 
         self.active_message_id = Some(assistant_id);

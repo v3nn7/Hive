@@ -560,6 +560,10 @@ impl Workbench {
         let on_event = move |event: super::hive_ai_view::HiveAiPanelEvent, window: &mut Window, cx: &mut gpui::App| {
             let clipboard_text = cx.read_from_clipboard().and_then(|item| item.text());
             let _ = view.update(cx, |workbench, cx| {
+                workbench.hive_ai.workspace_root = workbench
+                    .folder
+                    .as_ref()
+                    .and_then(|tree| tree.workspace.folders.first().map(|f| f.fs_path().to_path_buf()));
                 let active_file = workbench.hive_ai_active_file();
                 if matches!(event, super::hive_ai_view::HiveAiPanelEvent::FocusComposer) {
                     workbench.hive_ai_panel.composer_focused = true;

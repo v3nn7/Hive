@@ -149,6 +149,7 @@ pub enum SettingsModalEvent {
     SetUiDensity(String),
     ToggleShowWelcome,
     ToggleAllowImageGen,
+    ToggleTurboMode,
     SelectProvider(hive_ai::AiProvider),
     CheckAgyAuth,
     SignInAgy,
@@ -397,6 +398,16 @@ impl HiveSettingsModalState {
                     "Image generation tool enabled".to_string()
                 } else {
                     "Image generation tool disabled".to_string()
+                };
+                true
+            }
+            SettingsModalEvent::ToggleTurboMode => {
+                hive_ai.config.turbo_mode = !hive_ai.config.turbo_mode;
+                let _ = hive_ai.save_config(hive_ai.config.clone());
+                self.status_message = if hive_ai.config.turbo_mode {
+                    "Turbo Mode ON (auto-approve delete_file & commands)".to_string()
+                } else {
+                    "Turbo Mode OFF (confirm destructive actions)".to_string()
                 };
                 true
             }
@@ -1145,6 +1156,26 @@ fn render_ai_section(
                     if hive_ai.config.allow_image_generation { "Enabled" } else { "Disabled" },
                     hive_ai.config.allow_image_generation,
                     move |w, c| toggle_img_cb(SettingsModalEvent::ToggleAllowImageGen, w, c),
+                ))
+        })
+        .child({
+            let toggle_turbo_cb = on_event.clone();
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(rgb(TEXT_MUTED))
+                        .child("Turbo Mode (auto-approve delete_file & commands)"),
+                )
+                .child(action_button(
+                    "hive-settings-turbo-mode",
+                    if hive_ai.config.turbo_mode { "ON" } else { "OFF" },
+                    hive_ai.config.turbo_mode,
+                    move |w, c| toggle_turbo_cb(SettingsModalEvent::ToggleTurboMode, w, c),
                 ))
         })
         .child(endpoint_input(

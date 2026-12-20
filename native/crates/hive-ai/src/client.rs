@@ -62,11 +62,25 @@ impl OpenRouterClient {
         }
     }
 
-    /// Streams chat completion deltas into `tx`, aborting immediately when `cancel` fires.
+    /// Streams chat completion deltas into `tx` using the current process directory as workspace root.
     pub async fn stream_chat(
         &self,
         config: &AiConfig,
         messages: Vec<ChatMessage>,
+        cancel: CancelHandle,
+        tx: mpsc::UnboundedSender<StreamEvent>,
+    ) {
+        let workspace_root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        self.stream_chat_in_dir(config, messages, workspace_root, cancel, tx)
+            .await;
+    }
+
+    /// Streams chat completion deltas into `tx`, scoping all workspace tools to `workspace_root`.
+    pub async fn stream_chat_in_dir(
+        &self,
+        config: &AiConfig,
+        messages: Vec<ChatMessage>,
+        workspace_root: std::path::PathBuf,
         cancel: CancelHandle,
         tx: mpsc::UnboundedSender<StreamEvent>,
     ) {
@@ -96,7 +110,6 @@ impl OpenRouterClient {
         let body = Self::build_chat_request(config, messages);
         let mut wire_messages: Vec<serde_json::Value> =
             body.messages.iter().map(ChatMessage::to_wire_json).collect();
-        let workspace_root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
         const MAX_TOOL_ROUNDS: usize = 12;
 
         for _round in 0..MAX_TOOL_ROUNDS {
