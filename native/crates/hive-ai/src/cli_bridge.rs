@@ -95,22 +95,46 @@ fn find_in_path(exe_name: &str) -> Option<PathBuf> {
     None
 }
 
+/// Windows process creation flag that suppresses spawning a visible console window.
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn configure_hidden_command(cmd: &mut Command) -> &mut Command {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+fn configure_hidden_async_command(cmd: &mut AsyncCommand) -> &mut AsyncCommand {
+    #[cfg(target_os = "windows")]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 /// Runs `agy --version` and `agy login --status` synchronously to inspect CLI status.
 pub fn probe_agy_status(configured: &str) -> CliStatus {
     let Some(bin) = detect_agy_binary(configured) else {
         return CliStatus::NotInstalled;
     };
-    let version = match Command::new(&bin).arg("--version").output() {
+    let mut version_cmd = Command::new(&bin);
+    version_cmd.arg("--version");
+    configure_hidden_command(&mut version_cmd);
+    let version = match version_cmd.output() {
         Ok(out) if out.status.success() => {
             String::from_utf8_lossy(&out.stdout).lines().next().unwrap_or("").trim().to_string()
         }
         _ => return CliStatus::NotInstalled,
     };
 
-    let signed_in = Command::new(&bin)
-        .args(["login", "--status"])
-        .status()
-        .is_ok_and(|s| s.success());
+    let mut auth_cmd = Command::new(&bin);
+    auth_cmd.args(["login", "--status"]);
+    configure_hidden_command(&mut auth_cmd);
+    let signed_in = auth_cmd.status().is_ok_and(|s| s.success());
 
     if signed_in {
         CliStatus::InstalledSignedIn { version }
@@ -166,6 +190,7 @@ pub async fn stream_cli_prompt(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
+    configure_hidden_async_command(&mut cmd);
 
     let model = config.cli_model.trim();
     if !model.is_empty() {

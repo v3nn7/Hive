@@ -619,6 +619,10 @@ impl HiveAiState {
                     }
                     changed = true;
                 }
+                Ok(StreamEvent::ToolCalls(calls)) => {
+                    self.status_text = format!("Running {} tool(s)...", calls.len());
+                    changed = true;
+                }
                 Ok(StreamEvent::Usage(usage)) => {
                     self.last_usage = Some(usage);
                     if let Some(msg) = self.active_assistant_message_mut() {

@@ -128,6 +128,7 @@ pub struct TokenUsage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamEvent {
     Delta(String),
+    ToolCalls(Vec<crate::tools::ToolCall>),
     Usage(TokenUsage),
     Done,
     Error(String),

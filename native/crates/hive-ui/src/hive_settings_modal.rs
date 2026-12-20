@@ -183,6 +183,8 @@ pub struct HiveSettingsModalState {
     lan_hosting: bool,
     lan_pin: String,
     focus_handle: Option<FocusHandle>,
+    cli_status: std::sync::Arc<std::sync::Mutex<Option<hive_ai::CliStatus>>>,
+    cli_probe_in_flight: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Default for HiveSettingsModalState {
@@ -207,6 +209,8 @@ impl Default for HiveSettingsModalState {
             lan_hosting: false,
             lan_pin: PLACEHOLDER_PIN_IDLE.to_string(),
             focus_handle: None,
+            cli_status: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            cli_probe_in_flight: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 }
@@ -234,6 +238,28 @@ impl HiveSettingsModalState {
         if let Some(handle) = &self.focus_handle {
             handle.focus(window, cx);
         }
+    }
+
+    /// Probes `agy` status on a background thread so switching providers or clicking
+    /// `Check Auth` never blocks the GPUI UI thread.
+    pub fn spawn_cli_probe(&self, binary_path: String) {
+        use std::sync::atomic::Ordering;
+        if self
+            .cli_probe_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let status_slot = self.cli_status.clone();
+        let in_flight = self.cli_probe_in_flight.clone();
+        std::thread::spawn(move || {
+            let status = hive_ai::probe_agy_status(&binary_path);
+            if let Ok(mut guard) = status_slot.lock() {
+                *guard = Some(status);
+            }
+            in_flight.store(false, Ordering::Release);
+        });
     }
 
     /// Applies an event to modal and Hive AI state.
@@ -377,12 +403,20 @@ impl HiveSettingsModalState {
             SettingsModalEvent::SelectProvider(provider) => {
                 hive_ai.config.provider = provider;
                 let _ = hive_ai.save_config(hive_ai.config.clone());
+                if provider == hive_ai::AiProvider::CliBridge {
+                    let cached = self.cli_status.lock().ok().and_then(|g| g.clone());
+                    if cached.is_none() {
+                        self.spawn_cli_probe(hive_ai.config.cli_binary_path.clone());
+                        self.status_message = "Checking Antigravity CLI (agy)...".to_string();
+                        return true;
+                    }
+                }
                 self.status_message = format!("Active AI provider: {}", provider.label());
                 true
             }
             SettingsModalEvent::CheckAgyAuth => {
-                let status = hive_ai::probe_agy_status(&hive_ai.config.cli_binary_path);
-                self.status_message = format!("agy: {}", status.badge_label());
+                self.spawn_cli_probe(hive_ai.config.cli_binary_path.clone());
+                self.status_message = "Checking Antigravity CLI (agy)...".to_string();
                 true
             }
             SettingsModalEvent::SignInAgy => {
@@ -415,6 +449,10 @@ impl HiveSettingsModalState {
                         Ok(()) => self.status_message = DEFAULT_SAVE_STATUS.to_string(),
                         Err(err) => self.status_message = err,
                     }
+                    return true;
+                }
+                if field == AiInputField::SystemPrompt {
+                    self.status_message = "System Prompt is locked and cannot be edited".to_string();
                     return true;
                 }
 
@@ -1121,14 +1159,51 @@ fn render_ai_section(
             AiInputField::Temperature,
             false,
         ))
-        .child(endpoint_input(
-            "hive-settings-ai-system-prompt",
-            "System Prompt",
-            hive_ai.config.system_prompt.clone().unwrap_or_default(),
-            "Default system prompt",
-            AiInputField::SystemPrompt,
-            true,
-        ));
+        .child(
+            div()
+                .id("hive-settings-ai-system-prompt")
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgb(TEXT_MUTED))
+                                .child("System Prompt"),
+                        )
+                        .child(
+                            div()
+                                .px(px(6.))
+                                .py(px(1.))
+                                .rounded(px(4.))
+                                .bg(rgb(BG_AMBER_TINT))
+                                .border_1()
+                                .border_color(rgb(AMBER_BRIGHT))
+                                .text_size(px(10.))
+                                .text_color(rgb(AMBER_BRIGHT))
+                                .child("Locked"),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .px(px(10.))
+                        .py(px(7.))
+                        .rounded(px(6.))
+                        .bg(rgb(BG_EDITOR))
+                        .border_1()
+                        .border_color(rgb(BORDER))
+                        .text_size(px(11.))
+                        .text_color(rgb(TEXT_DIM))
+                        .child(hive_ai::HIVE_SYSTEM_PROMPT),
+                ),
+        );
 
     let mut provider_row = div().flex().flex_row().flex_wrap().gap(px(6.));
     for provider in hive_ai::AiProvider::ALL {
@@ -1169,11 +1244,26 @@ fn render_ai_section(
         .child(provider_card);
 
     if hive_ai.config.provider == hive_ai::AiProvider::CliBridge {
-        let cli_status = hive_ai::probe_agy_status(&hive_ai.config.cli_binary_path);
-        let (badge_color, badge_bg) = match cli_status {
-            hive_ai::CliStatus::InstalledSignedIn { .. } => (GREEN, GREEN_DIFF_BG),
-            hive_ai::CliStatus::InstalledNeedsLogin { .. } => (AMBER_BRIGHT, BG_AMBER_TINT),
-            hive_ai::CliStatus::NotInstalled => (RED, RED_DIFF_BG),
+        let probing = modal
+            .cli_probe_in_flight
+            .load(std::sync::atomic::Ordering::Acquire);
+        let cli_status = modal.cli_status.lock().ok().and_then(|g| g.clone());
+        let (badge_color, badge_bg) = if probing && cli_status.is_none() {
+            (AMBER_BRIGHT, BG_AMBER_TINT)
+        } else {
+            match cli_status.as_ref().unwrap_or(&hive_ai::CliStatus::NotInstalled) {
+                hive_ai::CliStatus::InstalledSignedIn { .. } => (GREEN, GREEN_DIFF_BG),
+                hive_ai::CliStatus::InstalledNeedsLogin { .. } => (AMBER_BRIGHT, BG_AMBER_TINT),
+                hive_ai::CliStatus::NotInstalled => (RED, RED_DIFF_BG),
+            }
+        };
+        let cli_badge_label = if probing && cli_status.is_none() {
+            "Checking...".to_string()
+        } else {
+            cli_status
+                .as_ref()
+                .map(hive_ai::CliStatus::badge_label)
+                .unwrap_or_else(|| "Click Check Auth".to_string())
         };
         let check_cb = on_event.clone();
         let login_cb = on_event.clone();
@@ -1197,7 +1287,7 @@ fn render_ai_section(
                             .text_size(px(10.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(badge_color))
-                            .child(cli_status.badge_label()),
+                            .child(cli_badge_label),
                     ),
             )
             .child(endpoint_input(

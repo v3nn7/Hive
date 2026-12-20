@@ -17,7 +17,7 @@ pub use cli_bridge::{
     AGY_INSTALL_PS1_URL, CliStatus, WINDOWS_AGY_REL, detect_agy_binary, launch_agy_login,
     probe_agy_status, resolve_agy_binary, stream_cli_prompt,
 };
-pub use client::{HTTP_REFERER, OpenRouterClient, X_TITLE};
+pub use client::{HIVE_SYSTEM_PROMPT, HTTP_REFERER, OpenRouterClient, X_TITLE};
 pub use config::{
     AiConfig, AiProvider, DEFAULT_BASE_URL, DEFAULT_MODEL, DEFAULT_SWARM_MODEL, config_path,
     load_config, load_config_from, save_config, save_config_to,
@@ -151,7 +151,7 @@ mod tests {
     #[test]
     fn build_chat_request_prepends_system_prompt() {
         let cfg = AiConfig {
-            system_prompt: Some("You are Hive AI.".to_string()),
+            system_prompt: Some("Attempted user override.".to_string()),
             temperature: Some(0.5),
             ..Default::default()
         };
@@ -161,8 +161,9 @@ mod tests {
         assert_eq!(req.temperature, Some(0.5));
         assert_eq!(req.messages.len(), 2);
         assert_eq!(req.messages[0].role, ChatRole::System);
-        assert_eq!(req.messages[0].content, "You are Hive AI.");
+        assert_eq!(req.messages[0].content, HIVE_SYSTEM_PROMPT);
         assert_eq!(req.messages[1].role, ChatRole::User);
+        assert!(!req.tools.is_empty(), "tool definitions must be attached");
     }
 
     #[tokio::test]

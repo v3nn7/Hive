@@ -198,6 +198,11 @@ impl HiveAiSettingsState {
             HiveAiSettingsEvent::KeyDown { field, key, text, paste, shift } => {
                 self.validation_error = None;
                 self.save_feedback = None;
+                if field == HiveAiSettingsField::SystemPrompt && key != "tab" && key != "escape" {
+                    self.validation_error =
+                        Some("System Prompt is locked and cannot be edited.".to_string());
+                    return true;
+                }
                 match key.as_str() {
                     "tab" => {
                         self.active_field = Some(if shift { field.prev() } else { field.next() });

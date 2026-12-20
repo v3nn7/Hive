@@ -203,6 +203,7 @@ impl AiProxy {
                         delta,
                     });
                 }
+                StreamEvent::ToolCalls(_) => {}
                 StreamEvent::Usage(usage) => {
                     prompt_tokens = usage.prompt_tokens;
                     completion_tokens = usage.completion_tokens;

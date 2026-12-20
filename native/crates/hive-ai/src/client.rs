@@ -15,6 +15,18 @@ use crate::types::{CancelHandle, ChatMessage, ChatRequest, StreamEvent};
 pub const HTTP_REFERER: &str = "https://github.com/v3nn7/hive";
 pub const X_TITLE: &str = "Hive";
 
+/// Built-in locked system prompt sent to the model on every request.
+/// Users cannot override or edit this prompt from Settings.
+pub const HIVE_SYSTEM_PROMPT: &str = "\
+You are Hive, an autonomous AI coding agent built directly into the Hive IDE (Rust/GPUI).
+
+Core rules:
+- You have direct access to workspace tools: read_file, write_file, replace_in_file, list_dir, search_code, delete_file, run_command, get_diagnostics, memory_read, memory_write, get_git_diff, open_file_in_editor, fetch_url, generate_image, and spawn_drones (orchestrator mode).
+- Whenever the user asks you to create, modify, inspect, fix, or run code or files, ALWAYS use the appropriate tool calls (e.g., write_file / replace_in_file / run_command / list_dir / read_file) instead of only pasting code blocks into chat.
+- Keep responses concise, accurate, and grounded in actual tool results. Never claim you created or edited a file unless a tool call succeeded.
+- Respect workspace boundaries (never attempt path traversal outside the workspace).
+- Respond in the same language as the user.";
+
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const TEST_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -37,20 +49,16 @@ impl OpenRouterClient {
         Self { http }
     }
 
-    /// Builds a streaming [`ChatRequest`], prepending `config.system_prompt` when non-empty.
+    /// Builds a streaming [`ChatRequest`], always prepending the locked [`HIVE_SYSTEM_PROMPT`]
+    /// and attaching the built-in workspace tool definitions.
     pub fn build_chat_request(config: &AiConfig, mut messages: Vec<ChatMessage>) -> ChatRequest {
-        if let Some(prompt) = config.system_prompt.as_deref() {
-            let trimmed = prompt.trim();
-            if !trimmed.is_empty() {
-                messages.insert(0, ChatMessage::system(trimmed));
-            }
-        }
+        messages.insert(0, ChatMessage::system(HIVE_SYSTEM_PROMPT));
         ChatRequest {
             model: config.model.trim().to_string(),
             messages,
             stream: true,
             temperature: config.temperature,
-            tools: Vec::new(),
+            tools: crate::tools::tool_defs(true),
         }
     }
 
@@ -86,98 +94,217 @@ impl OpenRouterClient {
 
         let url = format!("{}/chat/completions", config.trimmed_base_url());
         let body = Self::build_chat_request(config, messages);
-        let wire_messages: Vec<serde_json::Value> =
+        let mut wire_messages: Vec<serde_json::Value> =
             body.messages.iter().map(ChatMessage::to_wire_json).collect();
-        let mut wire_body = serde_json::json!({
-            "model": body.model,
-            "messages": wire_messages,
-            "stream": body.stream,
-        });
-        if let Some(temp) = body.temperature {
-            wire_body["temperature"] = serde_json::json!(temp);
-        }
-        if !body.tools.is_empty() {
-            wire_body["tools"] = serde_json::json!(body.tools);
-        }
+        let workspace_root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        const MAX_TOOL_ROUNDS: usize = 12;
 
-        let send_fut = self.http.post(&url).headers(headers).json(&wire_body).send();
-        let response = tokio::select! {
-            biased;
-            () = cancel.cancelled() => {
-                let _ = tx.send(StreamEvent::Done);
+        for _round in 0..MAX_TOOL_ROUNDS {
+            let mut wire_body = serde_json::json!({
+                "model": body.model,
+                "messages": wire_messages,
+                "stream": body.stream,
+            });
+            if let Some(temp) = body.temperature {
+                wire_body["temperature"] = serde_json::json!(temp);
+            }
+            if !body.tools.is_empty() {
+                wire_body["tools"] = serde_json::json!(body.tools);
+            }
+
+            let send_fut = self
+                .http
+                .post(&url)
+                .headers(headers.clone())
+                .json(&wire_body)
+                .send();
+            let response = tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    let _ = tx.send(StreamEvent::Done);
+                    return;
+                }
+                res = send_fut => match res {
+                    Ok(resp) => resp,
+                    Err(err) => {
+                        let _ = tx.send(StreamEvent::Error(format!("Request failed: {err}")));
+                        return;
+                    }
+                }
+            };
+
+            let status = response.status();
+            if !status.is_success() {
+                let err_body = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => {
+                        let _ = tx.send(StreamEvent::Done);
+                        return;
+                    }
+                    text = response.text() => text.unwrap_or_default(),
+                };
+                let detail = extract_error_message(&err_body);
+                let _ = tx.send(StreamEvent::Error(format!("HTTP {status}: {detail}")));
                 return;
             }
-            res = send_fut => match res {
-                Ok(resp) => resp,
-                Err(err) => {
-                    let _ = tx.send(StreamEvent::Error(format!("Request failed: {err}")));
-                    return;
+
+            let mut stream = response.bytes_stream();
+            let mut parser = SseParser::new();
+            let mut saw_done = false;
+            let mut assistant_text = String::new();
+            let mut pending_calls: Vec<crate::tools::ToolCall> = Vec::new();
+
+            loop {
+                let next_chunk = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => {
+                        let _ = tx.send(StreamEvent::Done);
+                        return;
+                    }
+                    item = stream.next() => item,
+                };
+
+                match next_chunk {
+                    Some(Ok(bytes)) => {
+                        for event in parser.push_bytes(&bytes) {
+                            match event {
+                                StreamEvent::Delta(ref d) => {
+                                    assistant_text.push_str(d);
+                                    if tx.send(event).is_err() {
+                                        return;
+                                    }
+                                }
+                                StreamEvent::ToolCalls(calls) => {
+                                    pending_calls.extend(calls);
+                                }
+                                StreamEvent::Usage(_) => {
+                                    if tx.send(event).is_err() {
+                                        return;
+                                    }
+                                }
+                                StreamEvent::Done => {
+                                    saw_done = true;
+                                }
+                                StreamEvent::Error(_) => {
+                                    let _ = tx.send(event);
+                                    return;
+                                }
+                            }
+                        }
+                        if saw_done {
+                            break;
+                        }
+                    }
+                    Some(Err(err)) => {
+                        let _ = tx.send(StreamEvent::Error(format!("Stream error: {err}")));
+                        return;
+                    }
+                    None => break,
                 }
             }
-        };
 
-        let status = response.status();
-        if !status.is_success() {
-            let err_body = tokio::select! {
-                biased;
-                () = cancel.cancelled() => {
-                    let _ = tx.send(StreamEvent::Done);
-                    return;
-                }
-                text = response.text() => text.unwrap_or_default(),
-            };
-            let detail = extract_error_message(&err_body);
-            let _ = tx.send(StreamEvent::Error(format!("HTTP {status}: {detail}")));
-            return;
-        }
-
-        let mut stream = response.bytes_stream();
-        let mut parser = SseParser::new();
-        let mut saw_done = false;
-
-        loop {
-            let next_chunk = tokio::select! {
-                biased;
-                () = cancel.cancelled() => {
-                    let _ = tx.send(StreamEvent::Done);
-                    return;
-                }
-                item = stream.next() => item,
-            };
-
-            match next_chunk {
-                Some(Ok(bytes)) => {
-                    for event in parser.push_bytes(&bytes) {
-                        if matches!(event, StreamEvent::Done) {
-                            saw_done = true;
-                        }
+            for event in parser.finish() {
+                match event {
+                    StreamEvent::Delta(ref d) => {
+                        assistant_text.push_str(d);
                         if tx.send(event).is_err() {
                             return;
                         }
-                        if saw_done {
+                    }
+                    StreamEvent::ToolCalls(calls) => {
+                        pending_calls.extend(calls);
+                    }
+                    StreamEvent::Usage(_) => {
+                        if tx.send(event).is_err() {
                             return;
                         }
                     }
+                    StreamEvent::Done => {}
+                    StreamEvent::Error(_) => {
+                        let _ = tx.send(event);
+                        return;
+                    }
                 }
-                Some(Err(err)) => {
-                    let _ = tx.send(StreamEvent::Error(format!("Stream error: {err}")));
-                    return;
-                }
-                None => break,
+            }
+
+            if pending_calls.is_empty() {
+                let _ = tx.send(StreamEvent::Done);
+                return;
+            }
+
+            let _ = tx.send(StreamEvent::ToolCalls(pending_calls.clone()));
+            let wire_calls: Vec<serde_json::Value> = pending_calls
+                .iter()
+                .map(|c| {
+                    serde_json::json!({
+                        "id": c.id,
+                        "type": "function",
+                        "function": {
+                            "name": c.name,
+                            "arguments": c.arguments,
+                        }
+                    })
+                })
+                .collect();
+            wire_messages.push(serde_json::json!({
+                "role": "assistant",
+                "content": if assistant_text.is_empty() {
+                    serde_json::Value::Null
+                } else {
+                    serde_json::Value::String(assistant_text)
+                },
+                "tool_calls": wire_calls,
+            }));
+
+            for call in pending_calls {
+                let _ = tx.send(StreamEvent::Delta(format!("\n\n> **Tool:** `{}`\n", call.name)));
+                let tool_result = match crate::tools::execute_tool_with_policy(
+                    &workspace_root,
+                    &call,
+                    config.turbo_mode,
+                ) {
+                    crate::tools::ToolOutcome::Output(out) => out,
+                    crate::tools::ToolOutcome::NeedsConfirmation { reason, .. } => {
+                        format!("Blocked: confirmation required ({reason}). Enable Turbo Mode in Settings to auto-approve.")
+                    }
+                    crate::tools::ToolOutcome::Error(err) => format!("Error: {err}"),
+                    crate::tools::ToolOutcome::FetchUrl { url } => {
+                        match crate::tools::fetch_url_async(&url).await {
+                            Ok(body) => body,
+                            Err(err) => format!("Error fetching {url}: {err}"),
+                        }
+                    }
+                    crate::tools::ToolOutcome::GenerateImage(req) => {
+                        match crate::image_gen::generate_image_async(config, &workspace_root, &req).await {
+                            Ok(res) => format!(
+                                "Generated image at {} ({} bytes, model: {})",
+                                res.path, res.bytes_written, res.model
+                            ),
+                            Err(err) => format!("Error generating image: {err}"),
+                        }
+                    }
+                    crate::tools::ToolOutcome::OpenFile { path, line } => {
+                        format!("Requested editor open: {path} (line: {:?})", line)
+                    }
+                    crate::tools::ToolOutcome::RequestDiagnostics { path } => {
+                        format!("Diagnostics requested for {:?}. Use run_command (`cargo check` / `cargo test`) if compiler output is needed.", path)
+                    }
+                    crate::tools::ToolOutcome::SpawnDrones(tasks) => {
+                        format!("Queued {} drone task(s) for Swarm dispatch.", tasks.len())
+                    }
+                };
+                wire_messages.push(serde_json::json!({
+                    "role": "tool",
+                    "tool_call_id": call.id,
+                    "content": tool_result,
+                }));
             }
         }
 
-        for event in parser.finish() {
-            if matches!(event, StreamEvent::Done) {
-                saw_done = true;
-            }
-            if tx.send(event).is_err() {
-                return;
-            }
-        }
-        if !saw_done {
-            let _ = tx.send(StreamEvent::Done);
-        }
+        let _ = tx.send(StreamEvent::Delta(
+            "\n\n> Stopped after reaching maximum tool call rounds.\n".to_string(),
+        ));
+        let _ = tx.send(StreamEvent::Done);
     }
 
     /// Convenience helper that spawns [`Self::stream_chat`] on the current Tokio runtime.
