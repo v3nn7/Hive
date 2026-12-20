@@ -8,7 +8,7 @@ export const collections = [
       {
         name: "App Icon",
         files: [
-          ["AppIcon.png", "512 × 512"],
+          ["AppIcon.png", "1024 × 1024"],
           ["assets/icon.png", "256 × 256"],
           ["AppIcon.ico", "Windows"],
         ],
@@ -17,40 +17,10 @@ export const collections = [
     ],
   },
   {
-    title: "Repository",
-    items: [
-      { name: "Social Preview", files: [["assets/social-preview.png", "1280 × 640"]] },
-      { name: "README Banner", files: [["assets/readme-banner.png", "2400 × 640"]] },
-    ],
-  },
-  {
-    title: "Screenshots",
-    items: [
-      { name: "Rust Editor", files: [["assets/readme-editor.png", "2368 × 1480"]] },
-      { name: "Dark Theme", files: [["assets/screenshot.png", "1600 × 1200"]] },
-      { name: "Light Theme", files: [["assets/screenshot-light.png", "1600 × 1200"]] },
-    ],
-  },
-  {
     title: "Installers",
     items: [
-      {
-        name: "macOS Disk Image",
-        files: [
-          ["assets/dmg.png", "817 × 522"],
-          ["assets/dmg@2x.png", "1634 × 1044"],
-        ],
-      },
       { name: "Windows Sidebar", files: [["assets/wizard.bmp", "492 × 906"]] },
       { name: "Windows Header", files: [["assets/wizard-small.bmp", "165 × 159"]] },
-    ],
-  },
-  {
-    title: "Project Charts",
-    items: [
-      { name: "Coverage", files: [["assets/coverage.svg", "Vector"]] },
-      { name: "Translation", files: [["assets/translation.svg", "Vector"]] },
-      { name: "Cost", files: [["assets/cost.svg", "Vector"]] },
     ],
   },
 ] as const;
