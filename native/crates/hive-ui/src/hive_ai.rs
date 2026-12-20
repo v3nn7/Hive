@@ -152,6 +152,7 @@ pub struct HiveAiState {
     next_message_id: u64,
     active_message_id: Option<u64>,
     active_stream_rx: Option<UnboundedReceiver<StreamEvent>>,
+    active_drone_streams: Vec<(u8, CancelHandle, UnboundedReceiver<StreamEvent>)>,
     test_rx: Option<oneshot::Receiver<Result<String, String>>>,
     client: Option<OpenRouterClient>,
 }
@@ -213,6 +214,7 @@ impl HiveAiState {
             next_message_id: 1,
             active_message_id: None,
             active_stream_rx: None,
+            active_drone_streams: Vec::new(),
             test_rx: None,
             client,
         }
@@ -430,6 +432,9 @@ impl HiveAiState {
         if let Some(cancel) = self.cancel_handle.take() {
             cancel.cancel();
         }
+        for (_, cancel, _) in self.active_drone_streams.drain(..) {
+            cancel.cancel();
+        }
         self.active_stream_rx = None;
         self.is_streaming = false;
         if let Some(msg_id) = self.active_message_id.take()
@@ -609,7 +614,165 @@ impl HiveAiState {
     pub fn poll_events(&mut self) -> bool {
         let mut changed = false;
         changed |= self.poll_stream_events();
+        changed |= self.poll_drone_streams();
         changed |= self.poll_test_result();
+        changed
+    }
+
+    /// Spawns real parallel worker drones on the background Tokio runtime using `swarm_model`.
+    pub fn spawn_worker_drones(&mut self, tasks: Vec<hive_ai::DroneTaskSpec>) {
+        if tasks.is_empty() {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let workspace_root = self
+            .workspace_root
+            .clone()
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        let mut base_config = self.config.clone();
+        if !base_config.swarm_model.trim().is_empty() {
+            base_config.model = base_config.swarm_model.trim().to_string();
+        }
+        self.swarm_dispatch_id = self.swarm_dispatch_id.saturating_add(1);
+        self.swarm_task = format!("Orchestrator dispatched {} drone(s)", tasks.len());
+
+        for spec in tasks.into_iter().take(MAX_SWARM_DRONES) {
+            let slot_idx = self
+                .drones
+                .iter()
+                .position(|d| d.status == DroneStatus::Idle)
+                .or_else(|| self.drones.iter().position(|d| d.status == DroneStatus::Done))
+                .unwrap_or(0);
+            let drone_id = self.drones[slot_idx].id;
+            let role = if spec.role.trim().is_empty() {
+                format!("Worker #{drone_id:02}")
+            } else {
+                spec.role.trim().to_string()
+            };
+            self.drones[slot_idx].role = role.clone();
+            self.drones[slot_idx].status = DroneStatus::Running;
+            self.drones[slot_idx].progress = 10;
+            self.drones[slot_idx].file = None;
+            self.swarm_activity.push(SwarmActivityLine {
+                drone_id: Some(drone_id),
+                tag: "[START]".to_string(),
+                text: format!("{role}: {}", spec.task.chars().take(100).collect::<String>()),
+                kind: ActivityKind::Info,
+            });
+
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let cancel = CancelHandle::new();
+            let task_cancel = cancel.clone();
+            let worker_client = client.clone();
+            let worker_cfg = base_config.clone();
+            let worker_root = workspace_root.clone();
+            let prompt = format!(
+                "You are Swarm Drone #{drone_id:02} ({role}). Execute this task directly inside the workspace using tools (write_file, replace_in_file, run_command, etc.) and keep your final reply concise:\n\n{}",
+                spec.task
+            );
+            ai_runtime().spawn(async move {
+                worker_client
+                    .stream_chat_worker(
+                        &worker_cfg,
+                        vec![ChatMessage::user(prompt)],
+                        worker_root,
+                        task_cancel,
+                        tx,
+                    )
+                    .await;
+            });
+            self.active_drone_streams.push((drone_id, cancel, rx));
+        }
+        self.is_streaming = true;
+    }
+
+    fn poll_drone_streams(&mut self) -> bool {
+        if self.active_drone_streams.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        let mut remaining = Vec::with_capacity(self.active_drone_streams.len());
+        let streams = std::mem::take(&mut self.active_drone_streams);
+        for (drone_id, cancel, mut rx) in streams {
+            let mut finished = false;
+            let mut last_err: Option<String> = None;
+            loop {
+                match rx.try_recv() {
+                    Ok(StreamEvent::ToolCalls(calls)) => {
+                        changed = true;
+                        let names = calls
+                            .iter()
+                            .map(|c| c.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        if let Some(slot) = self.drones.iter_mut().find(|d| d.id == drone_id) {
+                            slot.status = DroneStatus::Editing;
+                            slot.progress = slot.progress.saturating_add(15).min(90);
+                        }
+                        self.swarm_activity.push(SwarmActivityLine {
+                            drone_id: Some(drone_id),
+                            tag: "[TOOL]".to_string(),
+                            text: format!("Drone #{drone_id:02} running: {names}"),
+                            kind: ActivityKind::Progress,
+                        });
+                    }
+                    Ok(StreamEvent::Done) => {
+                        finished = true;
+                        changed = true;
+                        if let Some(slot) = self.drones.iter_mut().find(|d| d.id == drone_id) {
+                            slot.status = DroneStatus::Done;
+                            slot.progress = 100;
+                        }
+                        self.swarm_activity.push(SwarmActivityLine {
+                            drone_id: Some(drone_id),
+                            tag: "[PASS]".to_string(),
+                            text: format!("Drone #{drone_id:02} completed"),
+                            kind: ActivityKind::Pass,
+                        });
+                        break;
+                    }
+                    Ok(StreamEvent::Error(err)) => {
+                        finished = true;
+                        changed = true;
+                        last_err = Some(err.clone());
+                        if let Some(slot) = self.drones.iter_mut().find(|d| d.id == drone_id) {
+                            slot.status = DroneStatus::Failed;
+                        }
+                        self.swarm_activity.push(SwarmActivityLine {
+                            drone_id: Some(drone_id),
+                            tag: "[FAIL]".to_string(),
+                            text: format!("Drone #{drone_id:02}: {err}"),
+                            kind: ActivityKind::Fail,
+                        });
+                        break;
+                    }
+                    Ok(StreamEvent::Delta(_) | StreamEvent::Usage(_) | StreamEvent::SpawnDrones(_)) => {}
+                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                        finished = true;
+                        changed = true;
+                        if last_err.is_none() {
+                            if let Some(slot) = self.drones.iter_mut().find(|d| d.id == drone_id) {
+                                if matches!(slot.status, DroneStatus::Running | DroneStatus::Editing) {
+                                    slot.status = DroneStatus::Done;
+                                    slot.progress = 100;
+                                }
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+            if !finished {
+                remaining.push((drone_id, cancel, rx));
+            }
+        }
+        self.active_drone_streams = remaining;
+        if self.active_drone_streams.is_empty() && self.active_stream_rx.is_none() {
+            self.is_streaming = false;
+        }
         changed
     }
 
@@ -634,6 +797,12 @@ impl HiveAiState {
                     self.status_text = format!("Running {} tool(s)...", calls.len());
                     changed = true;
                 }
+                Ok(StreamEvent::SpawnDrones(tasks)) => {
+                    let count = tasks.len();
+                    self.spawn_worker_drones(tasks);
+                    self.status_text = format!("Spawned {count} Swarm drone(s)");
+                    changed = true;
+                }
                 Ok(StreamEvent::Usage(usage)) => {
                     self.last_usage = Some(usage);
                     if let Some(msg) = self.active_assistant_message_mut() {
@@ -648,23 +817,25 @@ impl HiveAiState {
                         Some(usage) => format!("Done · {} tokens", usage.total_tokens),
                         None => "Done".to_string(),
                     };
-                    let mut completed_drone: Option<u8> = None;
-                    for slot in &mut self.drones {
-                        if slot.status == DroneStatus::Running {
-                            slot.status = DroneStatus::Done;
-                            slot.progress = 100;
-                            if completed_drone.is_none() {
-                                completed_drone = Some(slot.id);
+                    if self.active_drone_streams.is_empty() {
+                        let mut completed_drone: Option<u8> = None;
+                        for slot in &mut self.drones {
+                            if slot.status == DroneStatus::Running {
+                                slot.status = DroneStatus::Done;
+                                slot.progress = 100;
+                                if completed_drone.is_none() {
+                                    completed_drone = Some(slot.id);
+                                }
                             }
                         }
-                    }
-                    if self.swarm_dispatch_id > 0 && completed_drone.is_some() {
-                        self.swarm_activity.push(SwarmActivityLine {
-                            drone_id: completed_drone,
-                            tag: "[PASS]".to_string(),
-                            text: self.status_text.clone(),
-                            kind: ActivityKind::Pass,
-                        });
+                        if self.swarm_dispatch_id > 0 && completed_drone.is_some() {
+                            self.swarm_activity.push(SwarmActivityLine {
+                                drone_id: completed_drone,
+                                tag: "[PASS]".to_string(),
+                                text: self.status_text.clone(),
+                                kind: ActivityKind::Pass,
+                            });
+                        }
                     }
                     break;
                 }

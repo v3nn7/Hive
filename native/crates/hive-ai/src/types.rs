@@ -129,6 +129,7 @@ pub struct TokenUsage {
 pub enum StreamEvent {
     Delta(String),
     ToolCalls(Vec<crate::tools::ToolCall>),
+    SpawnDrones(Vec<crate::tools::DroneTaskSpec>),
     Usage(TokenUsage),
     Done,
     Error(String),

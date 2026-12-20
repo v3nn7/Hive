@@ -51,14 +51,23 @@ impl OpenRouterClient {
 
     /// Builds a streaming [`ChatRequest`], always prepending the locked [`HIVE_SYSTEM_PROMPT`]
     /// and attaching the built-in workspace tool definitions.
-    pub fn build_chat_request(config: &AiConfig, mut messages: Vec<ChatMessage>) -> ChatRequest {
+    pub fn build_chat_request(config: &AiConfig, messages: Vec<ChatMessage>) -> ChatRequest {
+        Self::build_chat_request_with_tools(config, messages, true)
+    }
+
+    /// Builds a streaming [`ChatRequest`], optionally omitting `spawn_drones` for worker drones.
+    pub fn build_chat_request_with_tools(
+        config: &AiConfig,
+        mut messages: Vec<ChatMessage>,
+        include_orchestrator_tools: bool,
+    ) -> ChatRequest {
         messages.insert(0, ChatMessage::system(HIVE_SYSTEM_PROMPT));
         ChatRequest {
             model: config.model.trim().to_string(),
             messages,
             stream: true,
             temperature: config.temperature,
-            tools: crate::tools::tool_defs(true),
+            tools: crate::tools::tool_defs(include_orchestrator_tools),
         }
     }
 
@@ -81,6 +90,32 @@ impl OpenRouterClient {
         config: &AiConfig,
         messages: Vec<ChatMessage>,
         workspace_root: std::path::PathBuf,
+        cancel: CancelHandle,
+        tx: mpsc::UnboundedSender<StreamEvent>,
+    ) {
+        self.stream_chat_inner(config, messages, workspace_root, true, cancel, tx)
+            .await;
+    }
+
+    /// Streams a worker-drone chat completion inside `workspace_root` without `spawn_drones`.
+    pub async fn stream_chat_worker(
+        &self,
+        config: &AiConfig,
+        messages: Vec<ChatMessage>,
+        workspace_root: std::path::PathBuf,
+        cancel: CancelHandle,
+        tx: mpsc::UnboundedSender<StreamEvent>,
+    ) {
+        self.stream_chat_inner(config, messages, workspace_root, false, cancel, tx)
+            .await;
+    }
+
+    async fn stream_chat_inner(
+        &self,
+        config: &AiConfig,
+        messages: Vec<ChatMessage>,
+        workspace_root: std::path::PathBuf,
+        include_orchestrator_tools: bool,
         cancel: CancelHandle,
         tx: mpsc::UnboundedSender<StreamEvent>,
     ) {
@@ -107,7 +142,8 @@ impl OpenRouterClient {
         };
 
         let url = format!("{}/chat/completions", config.trimmed_base_url());
-        let body = Self::build_chat_request(config, messages);
+        let body =
+            Self::build_chat_request_with_tools(config, messages, include_orchestrator_tools);
         let mut wire_messages: Vec<serde_json::Value> =
             body.messages.iter().map(ChatMessage::to_wire_json).collect();
         const MAX_TOOL_ROUNDS: usize = 12;
@@ -190,6 +226,7 @@ impl OpenRouterClient {
                                 StreamEvent::ToolCalls(calls) => {
                                     pending_calls.extend(calls);
                                 }
+                                StreamEvent::SpawnDrones(_) => {}
                                 StreamEvent::Usage(_) => {
                                     if tx.send(event).is_err() {
                                         return;
@@ -227,6 +264,7 @@ impl OpenRouterClient {
                     StreamEvent::ToolCalls(calls) => {
                         pending_calls.extend(calls);
                     }
+                    StreamEvent::SpawnDrones(_) => {}
                     StreamEvent::Usage(_) => {
                         if tx.send(event).is_err() {
                             return;
@@ -270,7 +308,7 @@ impl OpenRouterClient {
             }));
 
             for call in pending_calls {
-                let _ = tx.send(StreamEvent::Delta(format!("\n\n> **Tool:** `{}`\n", call.name)));
+                let _ = tx.send(StreamEvent::Delta(format!("\n\n> **Tool:** `{}`\n\n", call.name)));
                 let tool_result = match crate::tools::execute_tool_with_policy(
                     &workspace_root,
                     &call,
@@ -303,7 +341,9 @@ impl OpenRouterClient {
                         format!("Diagnostics requested for {:?}. Use run_command (`cargo check` / `cargo test`) if compiler output is needed.", path)
                     }
                     crate::tools::ToolOutcome::SpawnDrones(tasks) => {
-                        format!("Queued {} drone task(s) for Swarm dispatch.", tasks.len())
+                        let count = tasks.len();
+                        let _ = tx.send(StreamEvent::SpawnDrones(tasks));
+                        format!("Dispatched {count} parallel worker drone(s) into the Swarm.")
                     }
                 };
                 wire_messages.push(serde_json::json!({
