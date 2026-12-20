@@ -73,6 +73,12 @@ VIAddVersionKey "LegalCopyright" "Copyright (C) Hive contributors. MPL-2.0."
 !define MUI_ABORTWARNING
 !define MUI_ICON "${RepoDir}\port\AppIcon.ico"
 !define MUI_UNICON "${RepoDir}\port\AppIcon.ico"
+!define MUI_WELCOMEFINISHPAGE_BITMAP "${RepoDir}\port\assets\nsis-wizard.bmp"
+!define MUI_UNWELCOMEFINISHPAGE_BITMAP "${RepoDir}\port\assets\nsis-wizard.bmp"
+!define MUI_HEADERIMAGE
+!define MUI_HEADERIMAGE_RIGHT
+!define MUI_HEADERIMAGE_BITMAP "${RepoDir}\port\assets\nsis-header.bmp"
+!define MUI_HEADERIMAGE_UNBITMAP "${RepoDir}\port\assets\nsis-header.bmp"
 !define MUI_WELCOMEPAGE_TITLE "Welcome to ${NameLong} Setup"
 !define MUI_WELCOMEPAGE_TEXT "This will install ${NameLong} ${Version} (${Arch}) for the current user.$\r$\n$\r$\nClick Next to continue."
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${ApplicationName}.exe"
