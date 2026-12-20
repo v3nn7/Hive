@@ -21,6 +21,10 @@ on:
         description: The product version of a branch build, e.g. 1.153.1 (a tag derives its own)
         type: string
         default: ''
+      candidate:
+        description: A candidate package without the test step, built with no LTO (a release never publishes this)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -45,9 +49,15 @@ jobs:
           # Windows runs manually; saving its 1.6 GB Rust cache into the shared 10 GB pool evicts ci.yml's caches.
           save-rust-cache: false
       - run: cargo build --release -p app -p updater --locked
+        # A candidate package: no LTO and parallel codegen, which cuts the link to minutes (port/notes.md "Build speed"
+        # keeps fat LTO for what a release ships).
+        env:
+          CARGO_PROFILE_RELEASE_LTO: ${{ inputs.candidate && 'false' || 'fat' }}
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ inputs.candidate && '16' || '1' }}
         working-directory: native
       # Every failing test in one run, not only the first failing binary's.
       - id: test
+        if: ${{ !inputs.candidate }}
         # fsPath lowercases the drive letter (uri.ts uriToFsPath) and the tests compare URIs built from temp paths:
         # a temp folder already in that form, and without the runner profile's 8.3 short name (RUNNER~1).
         shell: pwsh
@@ -61,7 +71,7 @@ jobs:
       # A red run of the app's tests: a harness that dies on an access violation loses libtest's panic output, so the
       # parallel step above names only the tests whose threads were in flight. One thread attributes the crash.
       - name: app tests on one thread
-        if: failure()
+        if: ${{ !inputs.candidate && failure() }}
         shell: pwsh
         run: cargo test -p app --bin hive --locked -- --test-threads=1 --nocapture
         env:
@@ -235,7 +245,7 @@ jobs:
 
   publish-installer:
     needs: [windows, sign]
-    if: ${{ !cancelled() && needs.windows.result == 'success' && (needs.sign.result == 'success' || needs.sign.result == 'skipped') }}
+    if: ${{ !cancelled() && !inputs.candidate && needs.windows.result == 'success' && (needs.sign.result == 'success' || needs.sign.result == 'skipped') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
