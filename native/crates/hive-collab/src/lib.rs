@@ -487,6 +487,7 @@ impl CollabClient {
         } else {
             &safe_ws_name
         });
+        let _ = std::fs::create_dir_all(&dest_dir);
 
         let tx = event_tx.clone();
         let endpoint_for_loop = endpoint.clone();

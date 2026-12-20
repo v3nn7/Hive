@@ -802,6 +802,15 @@ impl Render for Workbench {
             }
         }
         self.settings_modal.poll_lan_events();
+        if let Some((ws_name, dest_dir, file_count)) = self.settings_modal.take_synced_workspace() {
+            let _ = std::fs::create_dir_all(&dest_dir);
+            let workspace = crate::workspace::Workspace::open(dest_dir.clone());
+            self.folder = Some(crate::explorer::FileTree::new(workspace, self.settings.clone()));
+            self.hive_ai.workspace_root = Some(dest_dir);
+            self.settings_modal.status_message = format!(
+                "Opened synced workspace '{ws_name}' ({file_count} files)"
+            );
+        }
         if self.settings_modal.is_lan_active() {
             static LAN_TICK_RUNNING: std::sync::atomic::AtomicBool =
                 std::sync::atomic::AtomicBool::new(false);
@@ -820,7 +829,24 @@ impl Render for Workbench {
                         cx.background_executor().timer(std::time::Duration::from_millis(120)).await;
                         let keep_going = tick_view
                             .update(cx, |workbench, cx| {
-                                if workbench.settings_modal.poll_lan_events() {
+                                let mut dirty = workbench.settings_modal.poll_lan_events();
+                                if let Some((ws_name, dest_dir, file_count)) =
+                                    workbench.settings_modal.take_synced_workspace()
+                                {
+                                    let _ = std::fs::create_dir_all(&dest_dir);
+                                    let workspace =
+                                        crate::workspace::Workspace::open(dest_dir.clone());
+                                    workbench.folder = Some(crate::explorer::FileTree::new(
+                                        workspace,
+                                        workbench.settings.clone(),
+                                    ));
+                                    workbench.hive_ai.workspace_root = Some(dest_dir);
+                                    workbench.settings_modal.status_message = format!(
+                                        "Opened synced workspace '{ws_name}' ({file_count} files)"
+                                    );
+                                    dirty = true;
+                                }
+                                if dirty {
                                     cx.notify();
                                 }
                                 workbench.settings_modal.is_lan_active()

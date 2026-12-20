@@ -278,6 +278,14 @@ impl HiveSettingsModalState {
         self.lan_runtime.lock().ok().is_some_and(|rt| rt.is_active())
     }
 
+    /// Consumes a newly synced LAN workspace folder so the workbench can open it in Explorer.
+    pub fn take_synced_workspace(&self) -> Option<(String, std::path::PathBuf, usize)> {
+        self.lan_runtime
+            .lock()
+            .ok()
+            .and_then(|mut rt| rt.synced_workspace.take())
+    }
+
     /// Returns the number of currently authenticated LAN peers.
     pub fn lan_peer_count(&self) -> usize {
         self.lan_runtime.lock().ok().map_or(0, |rt| rt.peer_count())
