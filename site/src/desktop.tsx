@@ -230,7 +230,7 @@ function Benchmark() {
       </div>
       <p className="flex justify-between border-t-[0.5px] border-panel-line px-[15px] py-2 text-panel-muted">
         <a
-          href="https://github.com/v3nn7/hive/releases/tag/v1.151.0.3"
+          href="https://github.com/v3nn7/Hive/releases/tag/v1.152.0.4"
           className="transition-colors duration-150 hover:text-panel-fg"
         >
           How it was measured
