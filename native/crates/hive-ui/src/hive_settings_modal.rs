@@ -162,6 +162,7 @@ pub enum SettingsModalEvent {
         text: Option<String>,
         paste: Option<String>,
         shift: bool,
+        ctrl: bool,
     },
 }
 
@@ -184,6 +185,9 @@ pub struct HiveSettingsModalState {
     pub shortcut_query: String,
     pub status_message: String,
     temp_draft: String,
+    cursor: usize,
+    sel_anchor: Option<usize>,
+    clipboard_out: Option<String>,
     lan_hosting: bool,
     lan_pin: String,
     lan_runtime: std::sync::Arc<std::sync::Mutex<crate::hive_collab_runtime::LanCollabRuntime>>,
@@ -208,6 +212,9 @@ impl Default for HiveSettingsModalState {
             ui_density: "Compact".to_string(),
             show_welcome: true,
             temp_draft: String::new(),
+            cursor: 0,
+            sel_anchor: None,
+            clipboard_out: None,
             lan_rate_limit: 30,
             shortcut_query: String::new(),
             status_message: DEFAULT_SAVE_STATUS.to_string(),
@@ -271,6 +278,31 @@ impl HiveSettingsModalState {
     /// Returns the active LAN join URI when hosting, or `None` when idle.
     pub fn join_link(&self) -> Option<String> {
         self.lan_runtime.lock().ok().and_then(|rt| rt.join_link.clone())
+    }
+
+    /// Consumes text produced by Ctrl+C / Ctrl+X inside a Settings text field.
+    pub fn take_clipboard_write(&mut self) -> Option<String> {
+        self.clipboard_out.take()
+    }
+
+    fn field_value<'a>(&'a self, field: AiInputField, hive_ai: &'a HiveAiState) -> &'a str {
+        match field {
+            AiInputField::ApiKey => &hive_ai.config.api_key,
+            AiInputField::BaseUrl => &hive_ai.config.base_url,
+            AiInputField::Model => &hive_ai.config.model,
+            AiInputField::SwarmModel => &hive_ai.config.swarm_model,
+            AiInputField::ImageModel => &hive_ai.config.image_model,
+            AiInputField::CliBinaryPath => &hive_ai.config.cli_binary_path,
+            AiInputField::CliModel => &hive_ai.config.cli_model,
+            AiInputField::Temperature => &self.temp_draft,
+            AiInputField::SystemPrompt => hive_ai::HIVE_SYSTEM_PROMPT,
+        }
+    }
+
+    fn selection_range(&self, len: usize) -> Option<(usize, usize)> {
+        let anchor = self.sel_anchor?.min(len);
+        let cur = self.cursor.min(len);
+        (anchor != cur).then(|| (anchor.min(cur), anchor.max(cur)))
     }
 
     /// Returns `true` when the LAN runtime is hosting or actively connecting/receiving events.
@@ -549,6 +581,9 @@ impl HiveSettingsModalState {
             }
             SettingsModalEvent::FocusField(field) => {
                 self.active_field = Some(field);
+                let len = self.field_value(field, hive_ai).chars().count();
+                self.cursor = len;
+                self.sel_anchor = None;
                 true
             }
             SettingsModalEvent::KeyInput {
@@ -556,12 +591,16 @@ impl HiveSettingsModalState {
                 text,
                 paste,
                 shift,
+                ctrl,
             } => {
                 let Some(field) = self.active_field else {
                     return false;
                 };
                 if key == "tab" {
-                    self.active_field = Some(if shift { field.prev() } else { field.next() });
+                    let next = if shift { field.prev() } else { field.next() };
+                    self.active_field = Some(next);
+                    self.cursor = self.field_value(next, hive_ai).chars().count();
+                    self.sel_anchor = None;
                     return true;
                 }
                 if key == "enter" && field != AiInputField::SystemPrompt {
@@ -577,42 +616,171 @@ impl HiveSettingsModalState {
                     return true;
                 }
 
-                let target: &mut String = match field {
-                    AiInputField::ApiKey => &mut hive_ai.config.api_key,
-                    AiInputField::BaseUrl => &mut hive_ai.config.base_url,
-                    AiInputField::Model => &mut hive_ai.config.model,
-                    AiInputField::SwarmModel => &mut hive_ai.config.swarm_model,
-                    AiInputField::ImageModel => &mut hive_ai.config.image_model,
-                    AiInputField::CliBinaryPath => &mut hive_ai.config.cli_binary_path,
-                    AiInputField::CliModel => &mut hive_ai.config.cli_model,
-                    AiInputField::Temperature => &mut self.temp_draft,
-                    AiInputField::SystemPrompt => {
-                        hive_ai.config.system_prompt.get_or_insert_with(String::new)
+                let mut cursor = self.cursor;
+                let mut sel_anchor = self.sel_anchor;
+                let mut clipboard_out: Option<String> = None;
+                let mut changed = false;
+
+                let char_to_byte = |s: &str, ci: usize| -> usize {
+                    s.char_indices().nth(ci).map_or(s.len(), |(b, _)| b)
+                };
+                let delete_sel = |s: &mut String, cur: &mut usize, anc: &mut Option<usize>| -> bool {
+                    if let Some(a) = *anc {
+                        let len = s.chars().count();
+                        let (lo, hi) = (a.min(*cur).min(len), a.max(*cur).min(len));
+                        if lo != hi {
+                            let lo_b = char_to_byte(s, lo);
+                            let hi_b = char_to_byte(s, hi);
+                            s.replace_range(lo_b..hi_b, "");
+                            *cur = lo;
+                            *anc = None;
+                            return true;
+                        }
+                        *anc = None;
                     }
+                    false
                 };
 
-                let mut changed = false;
-                if let Some(pasted) = paste {
-                    let clean = if field == AiInputField::SystemPrompt {
-                        pasted
-                    } else {
-                        pasted.lines().collect::<Vec<_>>().join("")
+                {
+                    let target: &mut String = match field {
+                        AiInputField::ApiKey => &mut hive_ai.config.api_key,
+                        AiInputField::BaseUrl => &mut hive_ai.config.base_url,
+                        AiInputField::Model => &mut hive_ai.config.model,
+                        AiInputField::SwarmModel => &mut hive_ai.config.swarm_model,
+                        AiInputField::ImageModel => &mut hive_ai.config.image_model,
+                        AiInputField::CliBinaryPath => &mut hive_ai.config.cli_binary_path,
+                        AiInputField::CliModel => &mut hive_ai.config.cli_model,
+                        AiInputField::Temperature => &mut self.temp_draft,
+                        AiInputField::SystemPrompt => unreachable!(),
                     };
-                    if !clean.is_empty() {
-                        target.push_str(clean.trim_matches('\r'));
+                    let len = target.chars().count();
+                    cursor = cursor.min(len);
+                    if let Some(a) = sel_anchor {
+                        sel_anchor = Some(a.min(len));
+                    }
+
+                    if ctrl && key == "a" {
+                        sel_anchor = Some(0);
+                        cursor = len;
+                    } else if ctrl && key == "c" {
+                        if let Some(a) = sel_anchor {
+                            let (lo, hi) = (a.min(cursor), a.max(cursor));
+                            if lo != hi {
+                                clipboard_out = Some(target[char_to_byte(target, lo)..char_to_byte(target, hi)].to_string());
+                            }
+                        } else if !target.is_empty() {
+                            clipboard_out = Some(target.clone());
+                        }
+                    } else if ctrl && key == "x" {
+                        if let Some(a) = sel_anchor {
+                            let (lo, hi) = (a.min(cursor), a.max(cursor));
+                            if lo != hi {
+                                let lo_b = char_to_byte(target, lo);
+                                let hi_b = char_to_byte(target, hi);
+                                clipboard_out = Some(target[lo_b..hi_b].to_string());
+                                target.replace_range(lo_b..hi_b, "");
+                                cursor = lo;
+                                sel_anchor = None;
+                                changed = true;
+                            }
+                        } else if !target.is_empty() {
+                            clipboard_out = Some(std::mem::take(target));
+                            cursor = 0;
+                            sel_anchor = None;
+                            changed = true;
+                        }
+                    } else if let Some(pasted) = paste {
+                        let clean: String = pasted.lines().collect::<Vec<_>>().join("");
+                        let clean = clean.trim_matches('\r');
+                        if !clean.is_empty() {
+                            delete_sel(target, &mut cursor, &mut sel_anchor);
+                            let ins_b = char_to_byte(target, cursor);
+                            target.insert_str(ins_b, clean);
+                            cursor += clean.chars().count();
+                            changed = true;
+                        }
+                    } else if key == "left" {
+                        if shift && sel_anchor.is_none() {
+                            sel_anchor = Some(cursor);
+                        }
+                        if !shift && sel_anchor.is_some() {
+                            let a = sel_anchor.take().unwrap_or(cursor);
+                            cursor = a.min(cursor);
+                        } else if cursor > 0 {
+                            cursor -= 1;
+                        }
+                    } else if key == "right" {
+                        if shift && sel_anchor.is_none() {
+                            sel_anchor = Some(cursor);
+                        }
+                        if !shift && sel_anchor.is_some() {
+                            let a = sel_anchor.take().unwrap_or(cursor);
+                            cursor = a.max(cursor);
+                        } else if cursor < len {
+                            cursor += 1;
+                        }
+                    } else if key == "home" {
+                        if shift && sel_anchor.is_none() {
+                            sel_anchor = Some(cursor);
+                        } else if !shift {
+                            sel_anchor = None;
+                        }
+                        cursor = 0;
+                    } else if key == "end" {
+                        if shift && sel_anchor.is_none() {
+                            sel_anchor = Some(cursor);
+                        } else if !shift {
+                            sel_anchor = None;
+                        }
+                        cursor = len;
+                    } else if key == "backspace" {
+                        if delete_sel(target, &mut cursor, &mut sel_anchor) {
+                            changed = true;
+                        } else if cursor > 0 {
+                            let next_cur = if ctrl {
+                                let chars: Vec<char> = target.chars().collect();
+                                let mut i = cursor;
+                                while i > 0 && chars[i - 1].is_whitespace() {
+                                    i -= 1;
+                                }
+                                while i > 0 && !chars[i - 1].is_whitespace() && chars[i - 1] != '/' && chars[i - 1] != '-' {
+                                    i -= 1;
+                                }
+                                if i == cursor { cursor - 1 } else { i }
+                            } else {
+                                cursor - 1
+                            };
+                            let lo_b = char_to_byte(target, next_cur);
+                            let hi_b = char_to_byte(target, cursor);
+                            target.replace_range(lo_b..hi_b, "");
+                            cursor = next_cur;
+                            changed = true;
+                        }
+                    } else if key == "delete" {
+                        if delete_sel(target, &mut cursor, &mut sel_anchor) {
+                            changed = true;
+                        } else if cursor < len {
+                            let lo_b = char_to_byte(target, cursor);
+                            let hi_b = char_to_byte(target, cursor + 1);
+                            target.replace_range(lo_b..hi_b, "");
+                            changed = true;
+                        }
+                    } else if let Some(ch) = text
+                        && !ch.is_empty()
+                        && !ch.chars().all(|c| c.is_control())
+                    {
+                        delete_sel(target, &mut cursor, &mut sel_anchor);
+                        let ins_b = char_to_byte(target, cursor);
+                        target.insert_str(ins_b, &ch);
+                        cursor += ch.chars().count();
                         changed = true;
                     }
-                } else if key == "backspace" {
-                    changed = target.pop().is_some();
-                } else if key == "enter" && field == AiInputField::SystemPrompt {
-                    target.push('\n');
-                    changed = true;
-                } else if let Some(ch) = text
-                    && !ch.is_empty()
-                    && !ch.chars().all(|c| c.is_control())
-                {
-                    target.push_str(&ch);
-                    changed = true;
+                }
+
+                self.cursor = cursor;
+                self.sel_anchor = sel_anchor;
+                if let Some(out) = clipboard_out {
+                    self.clipboard_out = Some(out);
                 }
 
                 if changed && field == AiInputField::Temperature {
@@ -1202,8 +1370,51 @@ fn render_ai_section(
             .overflow_hidden()
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 cb(SettingsModalEvent::FocusField(field), window, cx);
-            })
-            .child(if is_empty { placeholder.to_string() } else { value });
+            });
+        if is_empty {
+            box_el = box_el.child(if focused {
+                format!("|{placeholder}")
+            } else {
+                placeholder.to_string()
+            });
+        } else if focused {
+            let chars: Vec<char> = value.chars().collect();
+            let len = chars.len();
+            let cur = modal.cursor.min(len);
+            if let Some((lo, hi)) = modal.selection_range(len) {
+                let before: String = chars[..lo].iter().collect();
+                let selected: String = chars[lo..hi].iter().collect();
+                let after: String = chars[hi..].iter().collect();
+                box_el = box_el.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .child(before)
+                        .child(
+                            div()
+                                .bg(rgb(BG_AMBER_TINT))
+                                .text_color(rgb(AMBER_BRIGHT))
+                                .child(selected),
+                        )
+                        .child(after),
+                );
+            } else {
+                let before: String = chars[..cur].iter().collect();
+                let after: String = chars[cur..].iter().collect();
+                box_el = box_el.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .child(before)
+                        .child(div().w(px(1.5)).h(px(14.)).bg(rgb(AMBER_BRIGHT)))
+                        .child(after),
+                );
+            }
+        } else {
+            box_el = box_el.child(value);
+        }
         if multiline {
             box_el = box_el.min_h(px(48.));
         }

@@ -935,20 +935,27 @@ impl Render for Workbench {
                     cx.notify();
                 } else if workbench.settings_modal.open && workbench.settings_modal.section == hive_settings_modal::SettingsSection::AiOpenRouter {
                     let key = event.keystroke.key.to_lowercase();
-                    let is_paste = (mods.control || mods.platform) && !mods.alt && key == "v";
+                    let ctrl = (mods.control || mods.platform) && !mods.alt;
+                    let is_paste = ctrl && key == "v";
+                    let is_edit_shortcut = ctrl && matches!(key.as_str(), "a" | "c" | "x" | "v" | "backspace");
+                    let is_nav = matches!(key.as_str(), "left" | "right" | "home" | "end" | "delete" | "backspace" | "enter" | "tab");
                     let paste = if is_paste {
                         cx.read_from_clipboard().and_then(|item| item.text())
                     } else {
                         None
                     };
-                    if is_paste || key == "backspace" || key == "enter" || key == "tab" || (event.keystroke.key_char.is_some() && !mods.control && !mods.platform && !mods.alt) {
+                    if is_edit_shortcut || is_nav || (event.keystroke.key_char.is_some() && !mods.control && !mods.platform && !mods.alt) {
                         let ev = hive_settings_modal::SettingsModalEvent::KeyInput {
                             key,
                             text: event.keystroke.key_char.clone(),
                             paste,
                             shift: mods.shift,
+                            ctrl,
                         };
                         if workbench.settings_modal.apply_event(ev, &mut workbench.hive_ai) {
+                            if let Some(clip) = workbench.settings_modal.take_clipboard_write() {
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(clip));
+                            }
                             workbench.hive_ai_panel.settings.sync_from(&workbench.hive_ai.config);
                         }
                         cx.stop_propagation();
