@@ -226,7 +226,7 @@ impl OpenRouterClient {
                                 StreamEvent::ToolCalls(calls) => {
                                     pending_calls.extend(calls);
                                 }
-                                StreamEvent::SpawnDrones(_) => {}
+                                StreamEvent::SpawnDrones(_) | StreamEvent::FileDiff { .. } => {}
                                 StreamEvent::Usage(_) => {
                                     if tx.send(event).is_err() {
                                         return;
@@ -264,7 +264,7 @@ impl OpenRouterClient {
                     StreamEvent::ToolCalls(calls) => {
                         pending_calls.extend(calls);
                     }
-                    StreamEvent::SpawnDrones(_) => {}
+                    StreamEvent::SpawnDrones(_) | StreamEvent::FileDiff { .. } => {}
                     StreamEvent::Usage(_) => {
                         if tx.send(event).is_err() {
                             return;
@@ -308,13 +308,52 @@ impl OpenRouterClient {
             }));
 
             for call in pending_calls {
+                let diff_target_path = if matches!(call.name.as_str(), "write_file" | "replace_in_file") {
+                    serde_json::from_str::<serde_json::Value>(&call.arguments)
+                        .ok()
+                        .and_then(|v| v.get("path").and_then(|p| p.as_str()).map(str::to_string))
+                } else {
+                    None
+                };
+                let before_content = diff_target_path.as_deref().and_then(|rel| {
+                    let abs = crate::tools::resolve_workspace_path(&workspace_root, rel).ok()?;
+                    Some(std::fs::read_to_string(abs).unwrap_or_default())
+                });
                 let _ = tx.send(StreamEvent::Delta(format!("\n\n> **Tool:** `{}`\n\n", call.name)));
                 let tool_result = match crate::tools::execute_tool_with_policy(
                     &workspace_root,
                     &call,
                     config.turbo_mode,
                 ) {
-                    crate::tools::ToolOutcome::Output(out) => out,
+                    crate::tools::ToolOutcome::Output(out) => {
+                        if let (Some(rel), Some(before)) = (&diff_target_path, &before_content) {
+                            if let Ok(abs) = crate::tools::resolve_workspace_path(&workspace_root, rel) {
+                                if let Ok(after) = std::fs::read_to_string(&abs) {
+                                    if before != &after {
+                                        let (added, removed, lines) = build_inline_diff(before, &after);
+                                        let _ = tx.send(StreamEvent::FileDiff {
+                                            path: rel.clone(),
+                                            added,
+                                            removed,
+                                            lines: lines.clone(),
+                                        });
+                                        let mut md = format!("**Diff:** `{rel}` (+{added} -{removed})\n```diff\n");
+                                        for (kind, text) in lines.iter().take(40) {
+                                            md.push(*kind);
+                                            md.push_str(text);
+                                            md.push('\n');
+                                        }
+                                        if lines.len() > 40 {
+                                            md.push_str(&format!("... ({} more lines)\n", lines.len() - 40));
+                                        }
+                                        md.push_str("```\n\n");
+                                        let _ = tx.send(StreamEvent::Delta(md));
+                                    }
+                                }
+                            }
+                        }
+                        out
+                    }
                     crate::tools::ToolOutcome::NeedsConfirmation { reason, .. } => {
                         format!("Blocked: confirmation required ({reason}). Enable Turbo Mode in Settings to auto-approve.")
                     }
@@ -412,6 +451,42 @@ impl OpenRouterClient {
             None => Ok("Connected to OpenRouter".to_string()),
         }
     }
+}
+
+fn build_inline_diff(before: &str, after: &str) -> (u32, u32, Vec<(char, String)>) {
+    let a: Vec<&str> = before.lines().collect();
+    let b: Vec<&str> = after.lines().collect();
+    let mut prefix = 0;
+    while prefix < a.len() && prefix < b.len() && a[prefix] == b[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while suffix < a.len().saturating_sub(prefix)
+        && suffix < b.len().saturating_sub(prefix)
+        && a[a.len() - 1 - suffix] == b[b.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    let removed_slice = &a[prefix..a.len() - suffix];
+    let added_slice = &b[prefix..b.len() - suffix];
+    let removed = removed_slice.len() as u32;
+    let added = added_slice.len() as u32;
+    let mut lines = Vec::new();
+    let ctx_start = prefix.saturating_sub(2);
+    for line in &a[ctx_start..prefix] {
+        lines.push((' ', (*line).to_string()));
+    }
+    for line in removed_slice.iter().take(40) {
+        lines.push(('-', (*line).to_string()));
+    }
+    for line in added_slice.iter().take(40) {
+        lines.push(('+', (*line).to_string()));
+    }
+    let ctx_end = (a.len() - suffix + 2).min(a.len());
+    for line in &a[a.len() - suffix..ctx_end] {
+        lines.push((' ', (*line).to_string()));
+    }
+    (added, removed, lines)
 }
 
 fn build_headers(api_key: &str) -> Result<HeaderMap> {

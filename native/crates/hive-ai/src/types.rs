@@ -130,6 +130,13 @@ pub enum StreamEvent {
     Delta(String),
     ToolCalls(Vec<crate::tools::ToolCall>),
     SpawnDrones(Vec<crate::tools::DroneTaskSpec>),
+    FileDiff {
+        path: String,
+        added: u32,
+        removed: u32,
+        /// `(kind, line)` where `kind` is `' '`, `'+'`, or `'-'`.
+        lines: Vec<(char, String)>,
+    },
     Usage(TokenUsage),
     Done,
     Error(String),

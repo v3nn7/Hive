@@ -836,7 +836,7 @@ impl HiveAiState {
                         });
                         break;
                     }
-                    Ok(StreamEvent::Delta(_) | StreamEvent::Usage(_) | StreamEvent::SpawnDrones(_)) => {}
+                    Ok(StreamEvent::Delta(_) | StreamEvent::Usage(_) | StreamEvent::SpawnDrones(_) | StreamEvent::FileDiff { .. }) => {}
                     Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
                     Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
                         finished = true;
@@ -889,6 +889,32 @@ impl HiveAiState {
                     let count = tasks.len();
                     self.spawn_worker_drones(tasks);
                     self.status_text = format!("Spawned {count} Swarm drone(s)");
+                    changed = true;
+                }
+                Ok(StreamEvent::FileDiff {
+                    path,
+                    added,
+                    removed,
+                    lines,
+                }) => {
+                    let mapped = lines
+                        .into_iter()
+                        .map(|(k, text)| {
+                            let kind = match k {
+                                '+' => DiffLineKind::Added,
+                                '-' => DiffLineKind::Removed,
+                                _ => DiffLineKind::Context,
+                            };
+                            (kind, text)
+                        })
+                        .collect();
+                    self.inline_diff = Some(InlineDroneDiff {
+                        drone_id: 0,
+                        role: format!("+{added} -{removed}"),
+                        relative_time: "just now".to_string(),
+                        file_path: path,
+                        lines: mapped,
+                    });
                     changed = true;
                 }
                 Ok(StreamEvent::Usage(usage)) => {
